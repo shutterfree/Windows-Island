@@ -10,8 +10,8 @@
         ResizeMode="NoResize"
         WindowStartupLocation="Manual"
         AllowDrop="True"
-        Width="536" Height="466"
-        FontFamily="Microsoft YaHei UI"
+        Width="516" Height="476"
+        FontFamily="Segoe UI Variable, Microsoft YaHei UI"
         UseLayoutRounding="True"
         SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display"
@@ -51,17 +51,27 @@
 
         <!-- Dark Obsidian TextBox -->
         <Style TargetType="TextBox">
-            <Setter Property="Padding" Value="11,7"/>
+            <Setter Property="Padding" Value="10,5"/>
             <Setter Property="Background" Value="#FF16181F"/>
             <Setter Property="Foreground" Value="#FFFFFF"/>
             <Setter Property="CaretBrush" Value="#FFFFFF"/>
             <Setter Property="SelectionBrush" Value="#660A84FF"/>
             <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="TextBox">
-                        <Border x:Name="InputSurface" Background="{TemplateBinding Background}" BorderBrush="#1FFFFFFF" BorderThickness="1" CornerRadius="10">
-                            <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"/>
+                        <Border x:Name="InputSurface"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="#1FFFFFFF"
+                                BorderThickness="1"
+                                CornerRadius="10"
+                                SnapsToDevicePixels="True">
+                            <ScrollViewer x:Name="PART_ContentHost"
+                                          Focusable="False"
+                                          HorizontalScrollBarVisibility="Hidden"
+                                          VerticalScrollBarVisibility="Hidden"
+                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsKeyboardFocused" Value="True">
@@ -227,23 +237,26 @@
         </Style>
     </Window.Resources>
 
-    <!-- Fixed-layout 480x410 stage: ShellBody handles lightweight pill frame, CrispContentLayer stays fixed-width & GPU-clipped (ZERO child layout thrashing per frame!) -->
+    <!-- Fixed-layout 460x420 stage: ShellBody handles lightweight pill frame, CrispContentLayer stays fixed-width & GPU-clipped -->
     <Grid x:Name="RootHost" Margin="28,8,28,28">
         <Grid x:Name="Shell"
-              Width="480" Height="410"
+              Width="460" Height="420"
               HorizontalAlignment="Center" VerticalAlignment="Top"
               Background="{x:Null}">
+            <Grid.RenderTransform>
+                <TranslateTransform x:Name="ShellSlideTransform" Y="0"/>
+            </Grid.RenderTransform>
 
             <!-- Lightweight animated capsule body (pure vector multi-ring shadow, ZERO DropShadowEffect per-frame rasterization!) -->
             <Grid x:Name="ShellBody"
-                  Width="148" Height="32"
+                  Width="142" Height="30"
                   HorizontalAlignment="Center" VerticalAlignment="Top"
                   Background="Transparent">
 
-                <!-- Fast GPU-native layered ambient shadow (100x faster than DropShadowEffect during 60-144Hz animation) -->
-                <Border x:Name="OuterShadowRing3" Margin="-5,-1,-5,-8" CornerRadius="22" Background="#0D000000" IsHitTestVisible="False"/>
-                <Border x:Name="OuterShadowRing2" Margin="-3,0,-3,-5" CornerRadius="19" Background="#1A000000" IsHitTestVisible="False"/>
-                <Border x:Name="OuterShadowLayer" Margin="-1,0,-1,-2" CornerRadius="17" Background="#2A000000" IsHitTestVisible="False"/>
+                <!-- Fast GPU-native layered ambient shadow -->
+                <Border x:Name="OuterShadowRing3" Margin="-5,-1,-5,-8" CornerRadius="21" Background="#0D000000" IsHitTestVisible="False"/>
+                <Border x:Name="OuterShadowRing2" Margin="-3,0,-3,-5" CornerRadius="18" Background="#1A000000" IsHitTestVisible="False"/>
+                <Border x:Name="OuterShadowLayer" Margin="-1,0,-1,-2" CornerRadius="16" Background="#2A000000" IsHitTestVisible="False"/>
 
                 <!-- LAYER 0 & LAYER 1: Pure Black Body (default) or Optional Liquid Glass Backdrop + GPU ps_2_0 Refraction -->
                 <Grid x:Name="GlassClipHost" IsHitTestVisible="False">
@@ -271,9 +284,9 @@
                     </Border>
                 </Grid>
 
-                <!-- LAYER 2: Ultra-subtle Dark Specular Rim Highlight -->
+                <!-- LAYER 2: Ultra-subtle Top-Lit Dark Specular Rim Highlight -->
                 <Grid x:Name="RimOverlayLayer" IsHitTestVisible="False">
-                    <Border x:Name="InnerShadowBorder" CornerRadius="16" BorderThickness="1" Margin="1" Opacity="0">
+                    <Border x:Name="InnerShadowBorder" CornerRadius="15" BorderThickness="1" Margin="1" Opacity="0">
                         <Border.BorderBrush>
                             <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
                                 <GradientStop Color="#2CFFFFFF" Offset="0.0"/>
@@ -284,20 +297,20 @@
                         </Border.BorderBrush>
                     </Border>
 
-                    <Border x:Name="SpecularRimBorder" CornerRadius="16" BorderThickness="1">
+                    <Border x:Name="SpecularRimBorder" CornerRadius="15" BorderThickness="1">
                         <Border.BorderBrush>
                             <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                                <GradientStop Color="#2EFFFFFF" Offset="0.0"/>
-                                <GradientStop Color="#14FFFFFF" Offset="0.5"/>
-                                <GradientStop Color="#1EFFFFFF" Offset="1.0"/>
+                                <GradientStop Color="#36FFFFFF" Offset="0.0"/>
+                                <GradientStop Color="#14FFFFFF" Offset="0.45"/>
+                                <GradientStop Color="#22FFFFFF" Offset="1.0"/>
                             </LinearGradientBrush>
                         </Border.BorderBrush>
                     </Border>
                 </Grid>
             </Grid>
 
-            <!-- LAYER 3: Fixed-width 480x410 Crisp Foreground Layer clipped by GPU _contentClip (ZERO re-measure/re-arrange during animation!) -->
-            <Grid x:Name="CrispContentLayer" Width="480" Height="410" HorizontalAlignment="Center" VerticalAlignment="Top" Background="{x:Null}">
+            <!-- LAYER 3: Fixed-width 460x420 Crisp Foreground Layer clipped by GPU _contentClip -->
+            <Grid x:Name="CrispContentLayer" Width="460" Height="420" HorizontalAlignment="Center" VerticalAlignment="Top" Background="{x:Null}">
 
                 <Grid x:Name="IdlePillContent" IsHitTestVisible="False" Visibility="Collapsed">
                     <TextBlock x:Name="IdleTimeText" Text="--:--" Visibility="Collapsed"/>
@@ -348,96 +361,160 @@
                     </StackPanel>
                 </Grid>
 
-                <!-- L2 / L3 Top Status Bar -->
-                <Grid x:Name="StatusBarHost" Height="42" VerticalAlignment="Top" Margin="15,3,15,0" Opacity="0" IsHitTestVisible="False">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
+                <!-- Streamlined L2 Top Status Bar (420px wide, fades out in L3 so there is ZERO double navigation!) -->
+                <Grid x:Name="StatusBarHost" Width="420" Height="42" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,3,0,0" Opacity="0" IsHitTestVisible="False">
+                    <Grid Margin="16,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
 
-                    <!-- Left Info Cluster -->
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                        <TextBlock x:Name="TimeText" Text="--:--" Foreground="#FFFFFF" FontFamily="Bahnschrift" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                        <Border Width="1" Height="11" Background="#2CFFFFFF" Margin="9,0" VerticalAlignment="Center"/>
-                        <Button x:Name="WeatherBtn" Background="Transparent" BorderThickness="0" Padding="4,2" Cursor="Hand" ToolTip="天气预报">
-                            <TextBlock x:Name="WeatherText" Text="18°" Foreground="#E8F0FF" FontFamily="Bahnschrift" FontSize="13.5" VerticalAlignment="Center"/>
-                        </Button>
-                        <TextBlock x:Name="NetSpeedText" Text="0K↓" Foreground="#9CE2E8F0" FontFamily="Bahnschrift" FontSize="11" Margin="6,1,0,0" VerticalAlignment="Center"/>
-                    </StackPanel>
+                        <!-- Left Info Cluster: Clock + Subtle Weather Pill + NetSpeed -->
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock x:Name="TimeText" Text="--:--" Foreground="#FFFFFF" FontFamily="Bahnschrift" FontSize="15.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                            <Button x:Name="WeatherBtn" Background="#16FFFFFF" BorderThickness="0" Padding="7,2.5" Margin="9,0,0,0" Cursor="Hand" ToolTip="查看天气预报">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="&#xE706;" FontFamily="Segoe MDL2 Assets" FontSize="10.5" Foreground="#FFFBBF24" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                    <TextBlock x:Name="WeatherText" Text="18°" Foreground="#F3F4F6" FontFamily="Bahnschrift" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                            <TextBlock x:Name="NetSpeedText" Text="0K↓" Foreground="#7CE2E8F0" FontFamily="Bahnschrift" FontSize="11" Margin="8,1,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
 
-                    <!-- Center Active App Icons -->
-                    <StackPanel x:Name="WindowIconsHost" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <!-- Center Active App Icons -->
+                        <StackPanel x:Name="WindowIconsHost" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center"/>
 
-                    <!-- Right Monochrome Action Icons -->
-                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button x:Name="MusicBtn" Style="{StaticResource StatusIconButtonStyle}" ToolTip="音乐与歌词">
-                            <Grid>
-                                <TextBlock Text="&#xE8D6;" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="#FFFFFF"/>
-                                <Ellipse x:Name="MusicPlayingDot" Width="5" Height="5" Fill="#FF30D158" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-1,-1,0" Visibility="Collapsed"/>
-                            </Grid>
-                        </Button>
-                        <Button x:Name="ShelfBtn" Style="{StaticResource StatusIconButtonStyle}" ToolTip="文件暂存架（拖文件到岛上暂存）" Margin="2,0,0,0">
-                            <Grid>
-                                <TextBlock Text="&#xE8F1;" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="#FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                <Border x:Name="ShelfBadge" Background="#FF0A84FF" Visibility="Collapsed" CornerRadius="6" Height="12" MinWidth="12" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-3,-4,0">
-                                    <TextBlock x:Name="ShelfCountText" Text="" Foreground="White" FontSize="8" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="2,0"/>
-                                </Border>
-                            </Grid>
-                        </Button>
-                        <Button x:Name="ConnectivityBtn" Style="{StaticResource StatusIconButtonStyle}" ToolTip="Wi-Fi 与蓝牙" Margin="2,0,0,0">
-                            <TextBlock Text="&#xE701;" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="#FFFFFF"/>
-                        </Button>
-                        <Button x:Name="NotificationBtn" Style="{StaticResource StatusIconButtonStyle}" ToolTip="微信 / QQ 与消息" Margin="2,0,0,0">
-                            <Grid>
-                                <TextBlock Text="&#xEA8F;" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="#FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                <Border x:Name="NotificationBadge" Background="#FF07C160" Visibility="Collapsed" CornerRadius="6" Height="12" MinWidth="12" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-3,-4,0">
-                                    <TextBlock x:Name="NotificationCountText" Text="" Foreground="White" FontSize="8" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="2,0"/>
-                                </Border>
-                            </Grid>
-                        </Button>
-                        <Button x:Name="ControlCenterBtn" Style="{StaticResource StatusIconButtonStyle}" ToolTip="快捷控制" Margin="2,0,0,0">
-                            <TextBlock Text="&#xE700;" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="#FFFFFF"/>
-                        </Button>
-                        <Button x:Name="SettingsBtn" Style="{StaticResource StatusIconButtonStyle}" ToolTip="设置与外观" Margin="2,0,0,0">
-                            <TextBlock Text="&#xE713;" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="#FFFFFF"/>
-                        </Button>
-                    </StackPanel>
+                        <!-- Streamlined Right 4-Button Cluster (Music, Drop Shelf, Messages, Control Center) -->
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="MusicBtn" Style="{StaticResource StatusIconButtonStyle}" ToolTip="音乐与歌词">
+                                <Grid>
+                                    <TextBlock Text="&#xE8D6;" FontFamily="Segoe MDL2 Assets" FontSize="13.5" Foreground="#F8FAFC"/>
+                                    <Ellipse x:Name="MusicPlayingDot" Width="5" Height="5" Fill="#FF30D158" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-1,-1,0" Visibility="Collapsed"/>
+                                </Grid>
+                            </Button>
+                            <Button x:Name="ShelfBtn" Style="{StaticResource StatusIconButtonStyle}" ToolTip="文件暂存架（拖文件到岛上暂存）" Margin="3,0,0,0">
+                                <Grid>
+                                    <TextBlock Text="&#xE8F1;" FontFamily="Segoe MDL2 Assets" FontSize="13.5" Foreground="#F8FAFC" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    <Border x:Name="ShelfBadge" Background="#FF0A84FF" Visibility="Collapsed" CornerRadius="6" Height="12" MinWidth="12" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-3,-4,0">
+                                        <TextBlock x:Name="ShelfCountText" Text="" Foreground="White" FontSize="8" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="2,0"/>
+                                    </Border>
+                                </Grid>
+                            </Button>
+                            <Button x:Name="NotificationBtn" Style="{StaticResource StatusIconButtonStyle}" ToolTip="微信 / QQ 与消息" Margin="3,0,0,0">
+                                <Grid>
+                                    <TextBlock Text="&#xEA8F;" FontFamily="Segoe MDL2 Assets" FontSize="13.5" Foreground="#F8FAFC" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    <Border x:Name="NotificationBadge" Background="#FF07C160" Visibility="Collapsed" CornerRadius="6" Height="12" MinWidth="12" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-3,-4,0">
+                                        <TextBlock x:Name="NotificationCountText" Text="" Foreground="White" FontSize="8" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="2,0"/>
+                                    </Border>
+                                </Grid>
+                            </Button>
+                            <Button x:Name="ControlCenterBtn" Style="{StaticResource StatusIconButtonStyle}" Background="#1EFFFFFF" ToolTip="展开控制中心" Margin="4,0,0,0">
+                                <TextBlock Text="&#xE712;" FontFamily="Segoe MDL2 Assets" FontSize="13.5" Foreground="#FFFFFF"/>
+                            </Button>
+                        </StackPanel>
+                    </Grid>
                 </Grid>
 
-                <!-- L2 Inline Media Strip -->
-                <Grid x:Name="L2MediaRow" Height="34" VerticalAlignment="Top" Margin="16,45,16,0" Opacity="0" Visibility="Collapsed">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
+                <!-- L2 Apple Intelligence-style AI Quick Ask Bar (with 1-click "看屏幕" Vision button!) -->
+                <Grid x:Name="L2AiBar" Width="420" Height="38" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,46,0,0" Opacity="0" Visibility="Collapsed">
+                    <Border Margin="14,0" CornerRadius="13" Background="#FF161922" BorderBrush="#26FFFFFF" BorderThickness="1" Padding="9,0,5,0">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
 
-                    <Border x:Name="L2MediaSourceBadge" Background="#28FFFFFF" CornerRadius="7" Padding="7,3" VerticalAlignment="Center" Cursor="Hand">
-                        <TextBlock x:Name="L2MediaSourceText" Text="音乐" Foreground="#FFFFFF" FontSize="10.5" FontWeight="SemiBold"/>
+                            <!-- AI Sparkle Glyph -->
+                            <TextBlock Text="&#xE734;" FontFamily="Segoe MDL2 Assets" FontSize="13" Foreground="#FFA78BFA" VerticalAlignment="Center" Margin="0,0,7,0"/>
+
+                            <!-- Quick Question Input + Subtle Placeholder -->
+                            <Grid Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock x:Name="L2AiPlaceholder"
+                                           Text="问 AI 点什么…  (Alt+Space)"
+                                           Foreground="#FF7B8394"
+                                           FontSize="12"
+                                           VerticalAlignment="Center"
+                                           IsHitTestVisible="False"/>
+                                <TextBox x:Name="L2AiInput"
+                                         Background="Transparent"
+                                         BorderThickness="0"
+                                         Padding="0,5,6,5"
+                                         FontSize="12.5"
+                                         Foreground="#FFFFFFFF"
+                                         CaretBrush="#FFFFFFFF"
+                                         VerticalContentAlignment="Center">
+                                    <TextBox.Template>
+                                        <ControlTemplate TargetType="TextBox">
+                                            <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" VerticalAlignment="Center"/>
+                                        </ControlTemplate>
+                                    </TextBox.Template>
+                                </TextBox>
+                            </Grid>
+
+                            <!-- "看屏幕" Vision Button (Left-click: instant full screen | Right-click: region select) -->
+                            <Button x:Name="L2VisionBtn"
+                                    Grid.Column="2"
+                                    Style="{StaticResource StatusIconButtonStyle}"
+                                    Width="28" Height="28"
+                                    Margin="2,0,3,0"
+                                    ToolTip="看屏幕：左键一键截当前屏幕，右键框选区域">
+                                <Grid>
+                                    <TextBlock x:Name="L2VisionGlyph" Text="&#xE722;" FontFamily="Segoe MDL2 Assets" FontSize="13" Foreground="#FFD1D5DB" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    <Ellipse x:Name="L2VisionAttachedDot" Width="6" Height="6" Fill="#FF30D158" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,1,1,0" Visibility="Collapsed"/>
+                                </Grid>
+                            </Button>
+
+                            <!-- Quick Send Button -->
+                            <Button x:Name="L2AiSendBtn"
+                                    Grid.Column="3"
+                                    Style="{StaticResource StatusIconButtonStyle}"
+                                    Width="26" Height="26"
+                                    Background="#FF0A84FF"
+                                    ToolTip="发送给 AI (Enter)">
+                                <TextBlock Text="&#xE724;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="#FFFFFFFF"/>
+                            </Button>
+                        </Grid>
                     </Border>
+                </Grid>
 
-                    <TextBlock x:Name="L2LyricText"
-                               Grid.Column="1"
-                               Margin="10,0"
-                               Foreground="#FFFFFF"
-                               FontSize="13"
-                               FontWeight="Medium"
-                               VerticalAlignment="Center"
-                               TextTrimming="CharacterEllipsis"
-                               Cursor="Hand"/>
+                <!-- L2 Inline Media Strip (positioned cleanly below AI Quick Bar when music is playing) -->
+                <Grid x:Name="L2MediaRow" Width="420" Height="34" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,88,0,0" Opacity="0" Visibility="Collapsed">
+                    <Grid Margin="16,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
 
-                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button x:Name="MiniPrevBtn" Style="{StaticResource StatusIconButtonStyle}" Width="26" Height="26" ToolTip="上一首">
-                            <TextBlock Text="&#xE892;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="#FFFFFF"/>
-                        </Button>
-                        <Button x:Name="MiniPlayPauseBtn" Style="{StaticResource StatusIconButtonStyle}" Width="28" Height="28" Background="#26FFFFFF" Margin="3,0" ToolTip="播放/暂停">
-                            <TextBlock x:Name="MiniPlayPauseGlyph" Text="&#xE769;" FontFamily="Segoe MDL2 Assets" FontSize="11.5" Foreground="#FFFFFF"/>
-                        </Button>
-                        <Button x:Name="MiniNextBtn" Style="{StaticResource StatusIconButtonStyle}" Width="26" Height="26" ToolTip="下一首">
-                            <TextBlock Text="&#xE893;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="#FFFFFF"/>
-                        </Button>
-                    </StackPanel>
+                        <Border x:Name="L2MediaSourceBadge" Background="#28FFFFFF" CornerRadius="7" Padding="7,3" VerticalAlignment="Center" Cursor="Hand">
+                            <TextBlock x:Name="L2MediaSourceText" Text="音乐" Foreground="#FFFFFF" FontSize="10.5" FontWeight="SemiBold"/>
+                        </Border>
+
+                        <TextBlock x:Name="L2LyricText"
+                                   Grid.Column="1"
+                                   Margin="10,0"
+                                   Foreground="#FFFFFF"
+                                   FontSize="13"
+                                   FontWeight="Medium"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"
+                                   Cursor="Hand"/>
+
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="MiniPrevBtn" Style="{StaticResource StatusIconButtonStyle}" Width="26" Height="26" ToolTip="上一首">
+                                <TextBlock Text="&#xE892;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="#FFFFFF"/>
+                            </Button>
+                            <Button x:Name="MiniPlayPauseBtn" Style="{StaticResource StatusIconButtonStyle}" Width="28" Height="28" Background="#26FFFFFF" Margin="3,0" ToolTip="播放/暂停">
+                                <TextBlock x:Name="MiniPlayPauseGlyph" Text="&#xE769;" FontFamily="Segoe MDL2 Assets" FontSize="11.5" Foreground="#FFFFFF"/>
+                            </Button>
+                            <Button x:Name="MiniNextBtn" Style="{StaticResource StatusIconButtonStyle}" Width="26" Height="26" ToolTip="下一首">
+                                <TextBlock Text="&#xE893;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="#FFFFFF"/>
+                            </Button>
+                        </StackPanel>
+                    </Grid>
                 </Grid>
 
                 <!-- Dedicated Compact Notification Capsule (332x54 light-open state: NO status bar, crisp vector WeChat/QQ icon, privacy-safe 2 lines, zero countdown UI) -->
@@ -568,41 +645,39 @@
                     <TextBlock x:Name="OsdBannerText" Text="" Foreground="#FFFFFF" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"/>
                 </Border>
 
-                <!-- L3 Expanded Glass Panel -->
-                <Grid x:Name="PanelHost" Margin="0,47,0,0" Opacity="0" Visibility="Collapsed" IsHitTestVisible="False">
-                    <Border BorderBrush="#1CFFFFFF" BorderThickness="0,1,0,0" Margin="14,0,14,0" VerticalAlignment="Top" IsHitTestVisible="False"/>
-
-                    <Grid Margin="15,10,15,12">
+                <!-- L3 Expanded Apple Bento Panel (starts right at top — ZERO double header!) -->
+                <Grid x:Name="PanelHost" Margin="0" Opacity="0" Visibility="Collapsed" IsHitTestVisible="False">
+                    <Grid Margin="15,13,15,14">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="*"/>
                         </Grid.RowDefinitions>
 
-                        <!-- Single-row refined segmented navigation dock -->
-                        <Grid Grid.Row="0" Margin="0,0,0,10">
+                        <!-- Single clean Apple Pill Navigation Header + Close Button -->
+                        <Grid Grid.Row="0" Margin="0,0,0,12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
 
-                            <Border Background="#FF12141A" BorderBrush="#1CFFFFFF" BorderThickness="1" CornerRadius="12" Padding="2.5" HorizontalAlignment="Left">
+                            <Border Background="#FF12141B" BorderBrush="#1CFFFFFF" BorderThickness="1" CornerRadius="14" Padding="3" HorizontalAlignment="Left">
                                 <StackPanel x:Name="PanelNavigation" Orientation="Horizontal"/>
                             </Border>
 
-                            <Button x:Name="PanelCloseButton" Grid.Column="1" Style="{StaticResource StatusIconButtonStyle}" Width="28" Height="28" Background="#1CFFFFFF" ToolTip="关闭 (Esc)">
-                                <TextBlock Text="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="10.5" Foreground="#FFFFFF"/>
+                            <Button x:Name="PanelCloseButton" Grid.Column="1" Style="{StaticResource StatusIconButtonStyle}" Width="30" Height="30" Background="#FF181B24" ToolTip="关闭 (Esc)">
+                                <TextBlock Text="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="10.5" Foreground="#D0FFFFFF"/>
                             </Button>
                         </Grid>
 
                         <!-- Inline toast bar -->
-                        <Border x:Name="PanelInlineToast" Grid.Row="1" Background="#30FFFFFF" BorderBrush="#44FFFFFF" BorderThickness="1" CornerRadius="10" Padding="10,6" Margin="0,0,0,8" Visibility="Collapsed">
+                        <Border x:Name="PanelInlineToast" Grid.Row="1" Background="#FF1D2434" BorderBrush="#3860A5FA" BorderThickness="1" CornerRadius="11" Padding="10,6" Margin="0,0,0,10" Visibility="Collapsed">
                             <TextBlock x:Name="PanelInlineToastText" Text="" Foreground="#FFFFFF" FontSize="12" TextWrapping="Wrap"/>
                         </Border>
 
-                        <!-- Scrollable panel content -->
+                        <!-- Scrollable Bento Content -->
                         <ScrollViewer x:Name="PanelScroll" Grid.Row="2" PanningMode="VerticalOnly" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                            <StackPanel x:Name="PanelContent" Margin="0,0,5,4"/>
+                            <StackPanel x:Name="PanelContent" Margin="0,0,4,4"/>
                         </ScrollViewer>
                     </Grid>
                 </Grid>

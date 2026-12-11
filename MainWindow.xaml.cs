@@ -42,8 +42,8 @@ public partial class MainWindow : Window
     private const double HostOuterPadX = 28;
     private const double HostOuterPadTop = 8;
     private const double BackdropBlurMargin = 28;
-    private const double L1IdleWidth = 148;
-    private const double L1IdleHeight = 32;
+    private const double L1IdleWidth = 142;
+    private const double L1IdleHeight = 30;
     private const double L1MusicWidth = 296;
     private const double L1MusicHeight = 36;
     private const double NotificationWidth = 332;
@@ -52,22 +52,34 @@ public partial class MainWindow : Window
     private const double HardwareAlertHeight = 46;
     private const double DropZoneWidth = 340;
     private const double DropZoneHeight = 76;
-    private const double L2Width = 480;
-    private const double L2CompactHeight = 48;
-    private const double L2MediaHeight = 84;
-    private const double L3Width = 480;
-    private const double L3Height = 410;
+    private const double L2Width = 420;
+    private const double L2CompactHeight = 94;
+    private const double L2MediaHeight = 128;
+    private const double L3Width = 460;
+    private const double L3Height = 420;
     private const double TopMargin = 4;
 
     private const int GWL_EXSTYLE = -20;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
+    private const int WS_EX_TRANSPARENT = 0x00000020;
     private const int WM_CLIPBOARDUPDATE = 0x031D;
+    private const int WM_HOTKEY = 0x0312;
+    private const int HOTKEY_SUMMON_ID = 0x4953;
+    private const uint MOD_ALT = 0x0001;
+    private const uint MOD_NOREPEAT = 0x4000;
+    private const uint VK_SPACE = 0x20;
+    private const int VK_LBUTTON = 0x01;
 
     [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool AddClipboardFormatListener(IntPtr hwnd);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT lpPoint);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string? lpClassName, string? lpWindowName);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -81,6 +93,7 @@ public partial class MainWindow : Window
     private readonly SystemMonitorService _sysMonitor;
     private readonly FileShelfService _fileShelf;
     private readonly HardwareAlertService _hwAlerts = new();
+    private readonly AiAssistantService _ai = new();
     private readonly MediaCoordinator _media = new();
     private readonly MessageIslandService _messages = new();
     private readonly BackdropCaptureService _backdropCapture = new();
@@ -106,6 +119,8 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _osdDismissTimer;
     private readonly DispatcherTimer _pomoTimer;
     private readonly DispatcherTimer _panelToastTimer;
+    private readonly DispatcherTimer _edgeWakeTimer;
+    private readonly DispatcherTimer _fileDragPollTimer;
 
     // Frozen reusable brushes (Native iPhone Pure-Black Dynamic Island + Apple Dark Mode palette)
     private static readonly SolidColorBrush BrushTextPrimary = Freeze(new SolidColorBrush(Color.FromRgb(255, 255, 255)));
@@ -151,6 +166,18 @@ public partial class MainWindow : Window
     private int _panelGeneration;
     private bool _isPointerOver;
     private bool _isFullScreenHidden;
+    private bool _isAutoHidden;
+    private bool _hotKeyRegistered;
+    private int _targetMonitorTopPx;
+    private int _targetMonitorCenterXPx = 960;
+    private DateTime _edgeHoverSinceUtc = DateTime.MinValue;
+    private bool _isAutoFileDragPopped;
+    private bool _isInternalDragOut;
+    private DateTime _fileDragMissingSinceUtc = DateTime.MinValue;
+    private CapturedScreen? _pendingVisionScreen;
+    private System.Threading.CancellationTokenSource? _aiStreamCts;
+    private bool _aiIsStreaming;
+    private string _latestAiAnswer = "";
     private bool _isStartupEnabled;
     private bool _isPomoRunning;
     private DateTime _pomoEndTime;
@@ -158,6 +185,7 @@ public partial class MainWindow : Window
     private long _l1WaveStartTicks = Stopwatch.GetTimestamp();
 
     private MediaStateSnapshot _mediaState;
+    private Color _currentAlbumAccent = Color.FromRgb(255, 69, 96);
     private int _currentLyricIndex = -1;
     private IslandMessage? _activeMessage;
     private int _activeMessageBurstCount;
@@ -240,21 +268,38 @@ public partial class MainWindow : Window
         _panelToastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
         _panelToastTimer.Tick += (_, _) => { _panelToastTimer.Stop(); PanelInlineToast.Visibility = Visibility.Collapsed; };
 
+        _edgeWakeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(65) };
+        _edgeWakeTimer.Tick += (_, _) => CheckTopEdgeWake();
+
+        _fileDragPollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(110) };
+        _fileDragPollTimer.Tick += (_, _) => PollGlobalFileDrag();
+        _fileDragPollTimer.Start();
+
         InitLiquidGlassPipeline();
 
         Loaded += OnWindowLoaded;
         Deactivated += (_, _) =>
         {
-            // Click outside the expanded L3 island panel -> gracefully collapse
             if (_state == IslandState.L3 && !_isPointerOver)
                 ClosePanel();
+            else if (_state == IslandState.L2 && !_isPointerOver && !L2AiInput.IsKeyboardFocused)
+                TransitionToL1();
         };
         PreviewKeyDown += (_, e) =>
         {
-            if (e.Key == Key.Escape && _state == IslandState.L3)
+            if (e.Key == Key.Escape)
             {
-                ClosePanel();
-                e.Handled = true;
+                if (_state == IslandState.L3)
+                {
+                    ClosePanel();
+                    e.Handled = true;
+                }
+                else if (_state == IslandState.L2)
+                {
+                    Keyboard.ClearFocus();
+                    TransitionToL1();
+                    e.Handled = true;
+                }
             }
         };
         SystemParameters.StaticPropertyChanged += OnDisplayMetricsChanged;
@@ -278,6 +323,10 @@ public partial class MainWindow : Window
     private void ApplyGlassThemeSettings()
     {
         var cfg = _config.Current;
+        bool needBackdropExclusion = cfg.HideFromCapture || cfg.ThemeMode != GlassThemeMode.PureBlack;
+        if (_hwnd != IntPtr.Zero)
+            _backdropCapture.SetCaptureExclusion(_hwnd, needBackdropExclusion);
+
         bool isLiquidOrCrystal = (cfg.ThemeMode == GlassThemeMode.LiquidGlass || cfg.ThemeMode == GlassThemeMode.CrystalGlass)
                                  && _backdropCapture.IsExclusionSupported;
         bool isCrystal = cfg.ThemeMode == GlassThemeMode.CrystalGlass;
@@ -385,6 +434,7 @@ public partial class MainWindow : Window
             _messages.InitializeAsync(_config.Current.WeChatQQAssistEnabled, _config.Current.NotificationInterrupt));
 
         FetchWeatherDataAsync();
+        UpdateAutoHideVisibility();
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -393,19 +443,23 @@ public partial class MainWindow : Window
         _hwnd = new WindowInteropHelper(this).Handle;
         SetWindowLong(_hwnd, GWL_EXSTYLE, GetWindowLong(_hwnd, GWL_EXSTYLE) | WS_EX_TOOLWINDOW);
 
-        // Exclude our own HWND from desktop capture so Liquid Glass never self-mirrors or flickers
-        _backdropCapture.ExcludeWindowFromCapture(_hwnd);
+        // Only exclude from capture when Liquid Glass needs backdrop slicing or user explicitly enables privacy hide.
+        // In Pure Black mode (default), WDA_NONE lets Windows Snipping Tool / OBS / WeChat screenshots capture the island cleanly!
+        bool needExclude = _config.Current.HideFromCapture || _config.Current.ThemeMode != GlassThemeMode.PureBlack;
+        _backdropCapture.SetCaptureExclusion(_hwnd, needExclude);
 
         var source = HwndSource.FromHwnd(_hwnd);
         source?.AddHook(WndProc);
         AddClipboardFormatListener(_hwnd);
         _messages.RegisterShellHook(_hwnd);
+        _hotKeyRegistered = RegisterHotKey(_hwnd, HOTKEY_SUMMON_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE);
     }
 
     protected override void OnClosed(EventArgs e)
     {
         SystemParameters.StaticPropertyChanged -= OnDisplayMetricsChanged;
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        if (_hotKeyRegistered && _hwnd != IntPtr.Zero) UnregisterHotKey(_hwnd, HOTKEY_SUMMON_ID);
         RemoveClipboardFormatListener(_hwnd);
 
         _leaveL2Timer.Stop();
@@ -418,6 +472,9 @@ public partial class MainWindow : Window
         _hwAlertDismissTimer.Stop();
         _osdDismissTimer.Stop();
         _pomoTimer.Stop();
+        _edgeWakeTimer.Stop();
+        _fileDragPollTimer.Stop();
+        _aiStreamCts?.Cancel();
 
         StopAudioVisualizer();
         StopL1WaveAnimation();
@@ -439,6 +496,12 @@ public partial class MainWindow : Window
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (msg == WM_HOTKEY && wParam.ToInt32() == HOTKEY_SUMMON_ID)
+        {
+            handled = true;
+            OnGlobalSummonHotkey();
+            return IntPtr.Zero;
+        }
         if (_messages.ShellHookMessageId != 0 && (uint)msg == _messages.ShellHookMessageId)
         {
             _messages.HandleShellHook(wParam, lParam);
@@ -475,10 +538,8 @@ public partial class MainWindow : Window
         WeatherBtn.Click += (_, _) => OpenPanel("天气");
         MusicBtn.Click += (_, _) => OpenPanel("音乐");
         ShelfBtn.Click += (_, _) => OpenPanel("暂存");
-        ConnectivityBtn.Click += (_, _) => OpenPanel("连接");
         NotificationBtn.Click += (_, _) => OpenPanel("消息");
-        ControlCenterBtn.Click += (_, _) => OpenPanel("快捷");
-        SettingsBtn.Click += (_, _) => OpenPanel("设置");
+        ControlCenterBtn.Click += (_, _) => OpenPanel("控制");
         PanelCloseButton.Click += (_, _) => ClosePanel();
 
         // File Drop Shelf drag-and-drop handlers
@@ -493,6 +554,189 @@ public partial class MainWindow : Window
 
         MessageCardHost.MouseLeftButtonDown += (_, e) => { e.Handled = true; FocusActiveMessageAndDismiss(); };
         MessageCardHost.MouseRightButtonDown += (_, e) => { e.Handled = true; DismissActiveMessage(); };
+
+        // L2 AI Quick Ask Bar events
+        L2AiInput.TextChanged += (_, _) =>
+            L2AiPlaceholder.Visibility = string.IsNullOrEmpty(L2AiInput.Text) ? Visibility.Visible : Visibility.Collapsed;
+        L2AiInput.GotFocus += (_, _) => { _leaveL2Timer.Stop(); Activate(); };
+        L2AiInput.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                SubmitQuickAiPrompt(L2AiInput.Text);
+                L2AiInput.Clear();
+            }
+        };
+        L2AiSendBtn.Click += (_, _) =>
+        {
+            SubmitQuickAiPrompt(L2AiInput.Text);
+            L2AiInput.Clear();
+        };
+        L2VisionBtn.Click += async (_, _) => await CaptureScreenForAiAsync(regionMode: false);
+        L2VisionBtn.MouseRightButtonUp += async (_, e) => { e.Handled = true; await CaptureScreenForAiAsync(regionMode: true); };
+    }
+
+    private void SetClickThrough(bool enable)
+    {
+        if (_hwnd == IntPtr.Zero) return;
+        int ex = GetWindowLong(_hwnd, GWL_EXSTYLE);
+        int next = enable ? (ex | WS_EX_TRANSPARENT) : (ex & ~WS_EX_TRANSPARENT);
+        if (next != ex) SetWindowLong(_hwnd, GWL_EXSTYLE, next);
+    }
+
+    private void UpdateAutoHideVisibility()
+    {
+        bool shouldHide = _config.Current.AutoHideEnabled &&
+                          _state == IslandState.L1 &&
+                          !_isPointerOver &&
+                          !_mediaState.IsPlaying &&
+                          _activeMessage == null &&
+                          _activeHwAlert == null &&
+                          !_isOsdVisible &&
+                          !_isFullScreenHidden;
+
+        if (shouldHide == _isAutoHidden) return;
+        _isAutoHidden = shouldHide;
+
+        if (shouldHide)
+        {
+            SetClickThrough(true);
+            var slideOut = new System.Windows.Media.Animation.DoubleAnimation(-46, TimeSpan.FromMilliseconds(210))
+            {
+                EasingFunction = new System.Windows.Media.Animation.CubicEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseIn }
+            };
+            var fadeOut = new System.Windows.Media.Animation.DoubleAnimation(0, TimeSpan.FromMilliseconds(180));
+            ShellSlideTransform.BeginAnimation(TranslateTransform.YProperty, slideOut);
+            Shell.BeginAnimation(OpacityProperty, fadeOut);
+            _edgeHoverSinceUtc = DateTime.MinValue;
+            if (!_edgeWakeTimer.IsEnabled) _edgeWakeTimer.Start();
+        }
+        else
+        {
+            _edgeWakeTimer.Stop();
+            SetClickThrough(false);
+            var slideIn = new System.Windows.Media.Animation.DoubleAnimation(0, TimeSpan.FromMilliseconds(220))
+            {
+                EasingFunction = new System.Windows.Media.Animation.CubicEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut }
+            };
+            var fadeIn = new System.Windows.Media.Animation.DoubleAnimation(1, TimeSpan.FromMilliseconds(160));
+            ShellSlideTransform.BeginAnimation(TranslateTransform.YProperty, slideIn);
+            Shell.BeginAnimation(OpacityProperty, fadeIn);
+        }
+    }
+
+    private void CheckTopEdgeWake()
+    {
+        if (!_isAutoHidden || _isFullScreenHidden) { _edgeWakeTimer.Stop(); return; }
+        if (!GetCursorPos(out POINT pt)) return;
+
+        bool inTopCenter = pt.Y <= _targetMonitorTopPx + 3 && Math.Abs(pt.X - _targetMonitorCenterXPx) <= 135;
+        if (!inTopCenter)
+        {
+            _edgeHoverSinceUtc = DateTime.MinValue;
+            return;
+        }
+
+        var now = DateTime.UtcNow;
+        if (_edgeHoverSinceUtc == DateTime.MinValue)
+        {
+            _edgeHoverSinceUtc = now;
+            return;
+        }
+
+        if ((now - _edgeHoverSinceUtc).TotalMilliseconds >= 95)
+        {
+            _edgeHoverSinceUtc = DateTime.MinValue;
+            SummonIsland(focusAiInput: false);
+        }
+    }
+
+    private void PollGlobalFileDrag()
+    {
+        if (_isFullScreenHidden || _isInternalDragOut) return;
+
+        bool lbtnDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        bool hasSysDragImage = lbtnDown && FindWindow("SysDragImage", null) != IntPtr.Zero;
+
+        bool dragNearTopEdge = false;
+        if (lbtnDown && !hasSysDragImage && _isAutoHidden && GetCursorPos(out POINT pt))
+        {
+            dragNearTopEdge = pt.Y <= _targetMonitorTopPx + 20 && Math.Abs(pt.X - _targetMonitorCenterXPx) <= 220;
+        }
+
+        bool externalFileDrag = hasSysDragImage || dragNearTopEdge;
+        if (externalFileDrag)
+        {
+            _fileDragMissingSinceUtc = DateTime.MinValue;
+            if (!_isAutoFileDragPopped && _state != IslandState.DropZone && _state != IslandState.L3)
+            {
+                _isAutoFileDragPopped = true;
+                _leaveL2Timer.Stop();
+                _hwAlertDismissTimer.Stop();
+                _messageDismissTimer.Stop();
+                _state = IslandState.DropZone;
+                UpdateAutoHideVisibility();
+                ComputeAndAnimateState(snappy: true);
+            }
+            return;
+        }
+
+        if (!_isAutoFileDragPopped) return;
+        if (_state != IslandState.DropZone)
+        {
+            _isAutoFileDragPopped = false;
+            _fileDragMissingSinceUtc = DateTime.MinValue;
+            return;
+        }
+
+        var now = DateTime.UtcNow;
+        if (_fileDragMissingSinceUtc == DateTime.MinValue)
+        {
+            _fileDragMissingSinceUtc = now;
+            return;
+        }
+
+        if ((now - _fileDragMissingSinceUtc).TotalMilliseconds >= 220)
+        {
+            _isAutoFileDragPopped = false;
+            _fileDragMissingSinceUtc = DateTime.MinValue;
+            _state = IslandState.L1;
+            ComputeAndAnimateState();
+            UpdateAutoHideVisibility();
+        }
+    }
+
+    private void OnGlobalSummonHotkey()
+    {
+        if (_isFullScreenHidden) return;
+        if (_state == IslandState.L2 || _state == IslandState.L3)
+        {
+            if (_state == IslandState.L3) ClosePanel();
+            Keyboard.ClearFocus();
+            _isPointerOver = false;
+            TransitionToL1();
+            return;
+        }
+        SummonIsland(focusAiInput: true);
+    }
+
+    private void SummonIsland(bool focusAiInput)
+    {
+        _leaveL2Timer.Stop();
+        _state = IslandState.L2;
+        UpdateAutoHideVisibility();
+        ComputeAndAnimateState(snappy: true);
+        _ = RefreshActiveAppsAsync();
+
+        if (focusAiInput)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+            {
+                Activate();
+                L2AiInput.Focus();
+            });
+        }
     }
 
     private void PositionHost()
@@ -536,6 +780,8 @@ public partial class MainWindow : Window
 
                 Left = Math.Round(dipLeft + (dipWidth - Width) * 0.5 + hOff);
                 Top = Math.Round(dipTop + topOff);
+                _targetMonitorTopPx = work.Top;
+                _targetMonitorCenterXPx = (int)Math.Round(work.Left + work.Width * 0.5 + hOff * scaleX);
                 RefreshBackdropNow();
                 return;
             }
@@ -660,6 +906,10 @@ public partial class MainWindow : Window
         L1MusicStrip.Opacity = showL1Music ? (1.0 - Math.Max(statusOp, msgOp) * 3.5) : 0;
         UpdateL1WaveRunningState(showL1Music);
 
+        bool showL2Ai = _state == IslandState.L2 && !_isOsdVisible && statusOp > 0.25;
+        L2AiBar.Visibility = showL2Ai ? Visibility.Visible : Visibility.Collapsed;
+        L2AiBar.Opacity = showL2Ai ? Math.Clamp((statusOp - 0.2) / 0.8, 0, 1) : 0;
+
         bool showL2Media = _state == IslandState.L2 && _mediaState.IsPlaying && !_isOsdVisible;
         L2MediaRow.Visibility = showL2Media && statusOp > 0.2 ? Visibility.Visible : Visibility.Collapsed;
         L2MediaRow.Opacity = showL2Media ? Math.Clamp((statusOp - 0.15) / 0.85, 0, 1) : 0;
@@ -673,12 +923,15 @@ public partial class MainWindow : Window
 
     private void ComputeAndAnimateState(bool snappy = false)
     {
+        UpdateAutoHideVisibility();
+
         if (_state == IslandState.L3)
         {
             SwitchGlassFilterLayer(expandedMenu: true);
             _backdropTimer.Interval = TimeSpan.FromMilliseconds(220);
             RefreshBackdropNow();
-            _spring.SetTargets(L3Width, L3Height, 26, statusOpacity: 1, panelOpacity: 1, messageOpacity: 0, snappy);
+            // Hide L2 status bar when L3 opens — single clean Apple navigation bar at top!
+            _spring.SetTargets(L3Width, L3Height, 28, statusOpacity: 0, panelOpacity: 1, messageOpacity: 0, snappy);
             return;
         }
 
@@ -747,15 +1000,18 @@ public partial class MainWindow : Window
 
     private void OnIslandDragLeave(object sender, DragEventArgs e)
     {
-        if (_state == IslandState.DropZone)
+        if (_state == IslandState.DropZone && !_isAutoFileDragPopped)
         {
             _state = IslandState.L1;
             ComputeAndAnimateState();
+            UpdateAutoHideVisibility();
         }
     }
 
     private void OnIslandDrop(object sender, DragEventArgs e)
     {
+        _isAutoFileDragPopped = false;
+        _fileDragMissingSinceUtc = DateTime.MinValue;
         if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
         if (e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
         {
@@ -880,7 +1136,7 @@ public partial class MainWindow : Window
             _messageDismissTimer.Start();
             return;
         }
-        if (_state == IslandState.L2 && !_isOsdVisible)
+        if (_state == IslandState.L2 && !_isOsdVisible && !L2AiInput.IsKeyboardFocused)
         {
             _leaveL2Timer.Stop();
             _leaveL2Timer.Start();
@@ -1356,6 +1612,7 @@ public partial class MainWindow : Window
             (byte)(a.B + (b.B - a.B) * t));
 
         Color lighter = Mix(accent, Colors.White, 0.35);
+        _currentAlbumAccent = accent;
         WaveBar1.Background = Freeze(new SolidColorBrush(Mix(accent, lighter, 0.15)));
         WaveBar2.Background = Freeze(new SolidColorBrush(Mix(accent, lighter, 0.45)));
         WaveBar3.Background = Freeze(new SolidColorBrush(lighter));
@@ -1467,7 +1724,7 @@ public partial class MainWindow : Window
         };
 
         var menu = new WinForms.ContextMenuStrip();
-        menu.Items.Add("打开控制中心", null, (_, _) => Dispatcher.BeginInvoke(() => OpenPanel("快捷")));
+        menu.Items.Add("打开控制中心", null, (_, _) => Dispatcher.BeginInvoke(() => OpenPanel("控制")));
         menu.Items.Add("外观与设置", null, (_, _) => Dispatcher.BeginInvoke(() => OpenPanel("设置")));
         menu.Items.Add(new WinForms.ToolStripSeparator());
         menu.Items.Add("退出 Island", null, (_, _) => Dispatcher.BeginInvoke(() => Application.Current.Shutdown()));

@@ -26,10 +26,15 @@ public sealed class IslandConfig
     public bool NotificationInterrupt { get; set; } = true;
     public bool WeChatQQAssistEnabled { get; set; } = true;
     public bool HardwareAlertsEnabled { get; set; } = true;
+    public bool AutoHideEnabled { get; set; } = true;
+    public bool HideFromCapture { get; set; } = false;
     public bool ClipboardHistory { get; set; } = false;
     public string PreferredMonitor { get; set; } = "";
     public double TopOffsetPx { get; set; } = 4.0;
     public double HorizontalOffsetPx { get; set; } = 0.0;
+    public string AiApiBaseUrl { get; set; } = "https://api.openai.com/v1";
+    public string AiApiKey { get; set; } = "";
+    public string AiModel { get; set; } = "gpt-4o-mini";
     public Dictionary<string, int> AppLaunchCounts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 

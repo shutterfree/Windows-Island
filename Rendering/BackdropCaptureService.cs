@@ -13,6 +13,7 @@ namespace Island.Rendering;
 /// </summary>
 public sealed class BackdropCaptureService : IDisposable
 {
+    private const uint WDA_NONE = 0x00000000;
     private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
     private const int SRCCOPY = 0x00CC0020;
 
@@ -79,13 +80,16 @@ public sealed class BackdropCaptureService : IDisposable
     public bool IsExclusionSupported => _excludedFromCapture;
     public WriteableBitmap? Bitmap => _targetBitmap;
 
-    public bool ExcludeWindowFromCapture(IntPtr hwnd)
+    public bool ExcludeWindowFromCapture(IntPtr hwnd) => SetCaptureExclusion(hwnd, true);
+
+    public bool SetCaptureExclusion(IntPtr hwnd, bool exclude)
     {
         if (hwnd == IntPtr.Zero) return false;
         try
         {
-            _excludedFromCapture = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-            return _excludedFromCapture;
+            bool ok = SetWindowDisplayAffinity(hwnd, exclude ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+            _excludedFromCapture = exclude && ok;
+            return ok;
         }
         catch
         {

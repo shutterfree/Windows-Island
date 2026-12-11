@@ -27,17 +27,51 @@ public partial class MainWindow
     private static readonly Lazy<CoreAudioController> LazyAudioController = new(() => new CoreAudioController());
     private CancellationTokenSource? _appsPanelCts;
 
+    // Apple Bento top-lit dark obsidian surface & hairline bevel brushes
+    private static readonly LinearGradientBrush BentoCardSurfaceBrush = Freeze(new LinearGradientBrush
+    {
+        StartPoint = new Point(0, 0),
+        EndPoint = new Point(0, 1),
+        GradientStops = new GradientStopCollection
+        {
+            new GradientStop(Color.FromRgb(27, 30, 40), 0.0),
+            new GradientStop(Color.FromRgb(18, 20, 27), 1.0)
+        }
+    });
+
+    private static readonly LinearGradientBrush BentoCardBorderBrush = Freeze(new LinearGradientBrush
+    {
+        StartPoint = new Point(0, 0),
+        EndPoint = new Point(0, 1),
+        GradientStops = new GradientStopCollection
+        {
+            new GradientStop(Color.FromArgb(42, 255, 255, 255), 0.0),
+            new GradientStop(Color.FromArgb(14, 255, 255, 255), 1.0)
+        }
+    });
+
+    private static readonly LinearGradientBrush BentoCardHoverBrush = Freeze(new LinearGradientBrush
+    {
+        StartPoint = new Point(0, 0),
+        EndPoint = new Point(0, 1),
+        GradientStops = new GradientStopCollection
+        {
+            new GradientStop(Color.FromRgb(38, 42, 56), 0.0),
+            new GradientStop(Color.FromRgb(26, 29, 39), 1.0)
+        }
+    });
+
     private void BuildPanelNavigation()
     {
         (string Key, string Label)[] sections =
         {
-            ("快捷", "快捷"),
+            ("AI", "AI"),
+            ("控制", "控制"),
             ("暂存", "暂存"),
             ("音乐", "音乐"),
             ("消息", "消息"),
             ("应用", "应用"),
             ("天气", "天气"),
-            ("连接", "连接"),
             ("设置", "设置")
         };
 
@@ -55,8 +89,8 @@ public partial class MainWindow
             var pill = new Border
             {
                 Background = Brushes.Transparent,
-                CornerRadius = new CornerRadius(9),
-                Padding = new Thickness(8, 5, 8, 5),
+                CornerRadius = new CornerRadius(9.5),
+                Padding = new Thickness(8.5, 5, 8.5, 5),
                 Child = txt
             };
             var btn = new Button
@@ -134,6 +168,8 @@ public partial class MainWindow
         {
             switch (key)
             {
+                case "AI": LoadAiPanel(); break;
+                case "控制":
                 case "快捷": LoadControlCenterPanel(); break;
                 case "暂存": LoadFileShelfPanel(); break;
                 case "音乐": LoadMusicPanel(); break;
@@ -164,13 +200,36 @@ public partial class MainWindow
     {
         return new Border
         {
-            Background = BrushCardBg,
-            BorderBrush = BrushCardBorder,
+            Background = BentoCardSurfaceBrush,
+            BorderBrush = BentoCardBorderBrush,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(15),
+            CornerRadius = new CornerRadius(18),
             Padding = padding ?? new Thickness(14),
             Margin = new Thickness(0, 0, 0, 10),
             Child = child
+        };
+    }
+
+    private static Border CreateIosIconBadge(string mdl2Glyph, Color color, double size = 26, double glyphSize = 12.5, bool solidFill = false)
+    {
+        return new Border
+        {
+            Width = size,
+            Height = size,
+            CornerRadius = new CornerRadius(size * 0.3),
+            Background = solidFill
+                ? Freeze(new SolidColorBrush(color))
+                : Freeze(new SolidColorBrush(Color.FromArgb(44, color.R, color.G, color.B))),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = mdl2Glyph,
+                FontFamily = new FontFamily("Segoe MDL2 Assets"),
+                FontSize = glyphSize,
+                Foreground = solidFill ? Brushes.White : Freeze(new SolidColorBrush(color)),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
         };
     }
 
@@ -224,16 +283,463 @@ public partial class MainWindow
         return sp;
     }
 
-    // ==================== 1. 快捷控制中心 ====================
+    // ==================== 0. AI 快捷问答 & 看屏幕多模态面板 ====================
+    private async Task CaptureScreenForAiAsync(bool regionMode)
+    {
+        var captured = regionMode
+            ? await ScreenVisionHelper.CaptureRegionAsync(this)
+            : await ScreenVisionHelper.CaptureMonitorAsync(this);
+
+        if (captured == null) return;
+
+        _pendingVisionScreen = captured;
+        L2VisionAttachedDot.Visibility = Visibility.Visible;
+        L2VisionGlyph.Foreground = BrushWeChat;
+        L2AiPlaceholder.Text = "已看屏幕！输入问题回车，或直接点发送";
+
+        if (_state == IslandState.L3 && _currentPanelKey == "AI")
+        {
+            LoadAiPanel();
+        }
+        else
+        {
+            _state = IslandState.L2;
+            UpdateAutoHideVisibility();
+            ComputeAndAnimateState(snappy: true);
+            Activate();
+            L2AiInput.Focus();
+        }
+    }
+
+    private void ClearPendingVisionScreen()
+    {
+        _pendingVisionScreen = null;
+        L2VisionAttachedDot.Visibility = Visibility.Collapsed;
+        L2VisionGlyph.Foreground = Freeze(new SolidColorBrush(Color.FromRgb(209, 213, 219)));
+        L2AiPlaceholder.Text = "问 AI 点什么…  (Alt+Space)";
+    }
+
+    private void SubmitQuickAiPrompt(string rawPrompt)
+    {
+        string prompt = (rawPrompt ?? "").Trim();
+        var attached = _pendingVisionScreen;
+        if (string.IsNullOrEmpty(prompt) && attached == null)
+        {
+            OpenPanel("AI");
+            return;
+        }
+
+        ClearPendingVisionScreen();
+        OpenPanel("AI");
+        _ = RunAiStreamAsync(prompt, attached);
+    }
+
+    private TextBlock? _aiLiveAnswerBlock;
+    private Button? _aiStopBtn;
+
+    private async Task RunAiStreamAsync(string prompt, CapturedScreen? vision)
+    {
+        _aiStreamCts?.Cancel();
+        _aiStreamCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _aiStreamCts = cts;
+        _aiIsStreaming = true;
+        _latestAiAnswer = "";
+
+        LoadAiPanel(streamingUserPrompt: string.IsNullOrEmpty(prompt) ? "帮我看看这张屏幕截图" : prompt, attachedThumb: vision?.Thumbnail);
+
+        try
+        {
+            var cfg = _config.Current;
+            var sb = new System.Text.StringBuilder();
+            await _ai.StreamAskAsync(
+                cfg.AiApiBaseUrl,
+                cfg.AiApiKey,
+                cfg.AiModel,
+                prompt,
+                vision?.JpegBytes,
+                delta =>
+                {
+                    sb.Append(delta);
+                    string text = sb.ToString();
+                    _latestAiAnswer = text;
+                    _ = Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
+                    {
+                        if (_aiLiveAnswerBlock != null)
+                        {
+                            _aiLiveAnswerBlock.Text = text;
+                            PanelScroll.ScrollToEnd();
+                        }
+                    });
+                },
+                cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            if (string.IsNullOrEmpty(_latestAiAnswer))
+                _latestAiAnswer = "已停止生成。";
+        }
+        catch (Exception ex)
+        {
+            _latestAiAnswer = $"请求失败：{ex.Message}";
+        }
+        finally
+        {
+            _aiIsStreaming = false;
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (_aiLiveAnswerBlock != null && !string.IsNullOrEmpty(_latestAiAnswer))
+                    _aiLiveAnswerBlock.Text = _latestAiAnswer;
+                if (_aiStopBtn != null) _aiStopBtn.Visibility = Visibility.Collapsed;
+            });
+        }
+    }
+
+    private void LoadAiPanel(string? streamingUserPrompt = null, System.Windows.Media.Imaging.BitmapImage? attachedThumb = null)
+    {
+        PanelContent.Children.Clear();
+        _aiLiveAnswerBlock = null;
+        _aiStopBtn = null;
+
+        // Top model status bar
+        var topRow = new Grid { Margin = new Thickness(2, 0, 2, 10) };
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var modelBadge = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        modelBadge.Children.Add(CreateIosIconBadge("\uE734", Color.FromRgb(167, 139, 250), 22, 11));
+        modelBadge.Children.Add(new TextBlock
+        {
+            Text = string.IsNullOrWhiteSpace(_config.Current.AiModel) ? "未配置模型" : _config.Current.AiModel,
+            Foreground = BrushTextSecondary,
+            FontSize = 11.5,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(7, 0, 0, 0)
+        });
+        topRow.Children.Add(modelBadge);
+
+        var topActions = new StackPanel { Orientation = Orientation.Horizontal };
+        if (_ai.History.Count > 0)
+        {
+            var clearBtn = new Button { Content = "新对话", FontSize = 11, Padding = new Thickness(9, 4, 9, 4), Margin = new Thickness(0, 0, 6, 0) };
+            clearBtn.Click += (_, _) => { _aiStreamCts?.Cancel(); _ai.ClearHistory(); _latestAiAnswer = ""; LoadAiPanel(); };
+            topActions.Children.Add(clearBtn);
+        }
+        var cfgBtn = new Button { Content = "配置 API", FontSize = 11, Padding = new Thickness(9, 4, 9, 4) };
+        cfgBtn.Click += (_, _) => OpenPanel("设置");
+        topActions.Children.Add(cfgBtn);
+        Grid.SetColumn(topActions, 1);
+        topRow.Children.Add(topActions);
+        PanelContent.Children.Add(topRow);
+
+        // Quick inline input + "看屏幕" Vision bar inside L3 AI panel
+        var inputCardStack = new StackPanel();
+        if (_pendingVisionScreen != null)
+        {
+            var previewGrid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            previewGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            previewGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            previewGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var thumbBorder = new Border { Width = 54, Height = 34, CornerRadius = new CornerRadius(7), ClipToBounds = true };
+            thumbBorder.Child = new Image { Source = _pendingVisionScreen.Thumbnail, Stretch = Stretch.UniformToFill };
+            previewGrid.Children.Add(thumbBorder);
+
+            var desc = new TextBlock { Text = $"已截取屏幕 ({_pendingVisionScreen.Width}×{_pendingVisionScreen.Height})", Foreground = BrushWeChat, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(9, 0, 6, 0) };
+            Grid.SetColumn(desc, 1);
+            previewGrid.Children.Add(desc);
+
+            var rmImgBtn = new Button { Content = "移除", FontSize = 10.5, Padding = new Thickness(8, 3, 8, 3) };
+            rmImgBtn.Click += (_, _) => { ClearPendingVisionScreen(); LoadAiPanel(); };
+            Grid.SetColumn(rmImgBtn, 2);
+            previewGrid.Children.Add(rmImgBtn);
+            inputCardStack.Children.Add(previewGrid);
+        }
+
+        var askGrid = new Grid();
+        askGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        askGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        askGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var askBox = new TextBox { Height = 34, ToolTip = "输入问题按 Enter 发送给 AI" };
+        askBox.GotFocus += (_, _) => Activate();
+        void DoAsk()
+        {
+            string q = askBox.Text.Trim();
+            if (string.IsNullOrEmpty(q) && _pendingVisionScreen == null) { askBox.Focus(); return; }
+            var screen = _pendingVisionScreen;
+            ClearPendingVisionScreen();
+            askBox.Clear();
+            _ = RunAiStreamAsync(q, screen);
+        }
+        askBox.KeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; DoAsk(); } };
+
+        var visionBtn = new Button
+        {
+            Content = CreateIconLabel("\uE722", "看屏幕", 11.5),
+            Height = 34,
+            Padding = new Thickness(10, 0, 10, 0),
+            Margin = new Thickness(7, 0, 6, 0),
+            ToolTip = "左键：一键截当前全屏 | 右键：框选区域截图"
+        };
+        visionBtn.Click += async (_, _) => await CaptureScreenForAiAsync(regionMode: false);
+        visionBtn.MouseRightButtonUp += async (_, e) => { e.Handled = true; await CaptureScreenForAiAsync(regionMode: true); };
+
+        var sendBtn = new Button
+        {
+            Content = new TextBlock { Text = "\uE724", FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 12, Foreground = Brushes.White },
+            Width = 34,
+            Height = 34,
+            Background = BrushAccent,
+            BorderThickness = new Thickness(0),
+            ToolTip = "发送"
+        };
+        sendBtn.Click += (_, _) => DoAsk();
+
+        Grid.SetColumn(visionBtn, 1);
+        Grid.SetColumn(sendBtn, 2);
+        askGrid.Children.Add(askBox);
+        askGrid.Children.Add(visionBtn);
+        askGrid.Children.Add(sendBtn);
+        inputCardStack.Children.Add(askGrid);
+        PanelContent.Children.Add(CreateGlassCard(inputCardStack, new Thickness(11)));
+
+        // If streaming or have conversation history, show clean Apple Bento Q&A cards
+        if (streamingUserPrompt != null || _ai.History.Count > 0)
+        {
+            if (streamingUserPrompt != null)
+            {
+                var qStack = new StackPanel();
+                if (attachedThumb != null)
+                {
+                    var imgBorder = new Border { Height = 72, CornerRadius = new CornerRadius(10), ClipToBounds = true, Margin = new Thickness(0, 0, 0, 8), HorizontalAlignment = HorizontalAlignment.Left };
+                    imgBorder.Child = new Image { Source = attachedThumb, Stretch = Stretch.Uniform };
+                    qStack.Children.Add(imgBorder);
+                }
+                qStack.Children.Add(new TextBlock { Text = streamingUserPrompt, Foreground = BrushTextPrimary, FontSize = 12.5, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
+                PanelContent.Children.Add(CreateGlassCard(qStack, new Thickness(12, 10, 12, 10)));
+
+                var ansStack = new StackPanel();
+                var ansHeader = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+                ansHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                ansHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                ansHeader.Children.Add(new TextBlock { Text = "AI 回复", Foreground = BrushTextSecondary, FontSize = 11, VerticalAlignment = VerticalAlignment.Center });
+
+                var ansBtns = new StackPanel { Orientation = Orientation.Horizontal };
+                _aiStopBtn = new Button { Content = "停止", FontSize = 10.5, Background = BrushDanger, Padding = new Thickness(8, 3, 8, 3), Margin = new Thickness(0, 0, 6, 0), Visibility = _aiIsStreaming ? Visibility.Visible : Visibility.Collapsed };
+                _aiStopBtn.Click += (_, _) => _aiStreamCts?.Cancel();
+                var copyBtn = new Button { Content = "复制", FontSize = 10.5, Padding = new Thickness(8, 3, 8, 3) };
+                copyBtn.Click += (_, _) =>
+                {
+                    if (!string.IsNullOrEmpty(_latestAiAnswer))
+                    {
+                        try { Clipboard.SetText(_latestAiAnswer); ShowPanelInlineToast("已复制 AI 回复"); } catch { }
+                    }
+                };
+                ansBtns.Children.Add(_aiStopBtn);
+                ansBtns.Children.Add(copyBtn);
+                Grid.SetColumn(ansBtns, 1);
+                ansHeader.Children.Add(ansBtns);
+                ansStack.Children.Add(ansHeader);
+
+                _aiLiveAnswerBlock = new TextBlock
+                {
+                    Text = string.IsNullOrEmpty(_latestAiAnswer) ? "正在思考…" : _latestAiAnswer,
+                    Foreground = BrushTextPrimary,
+                    FontSize = 12.5,
+                    LineHeight = 20,
+                    TextWrapping = TextWrapping.Wrap
+                };
+                ansStack.Children.Add(_aiLiveAnswerBlock);
+                PanelContent.Children.Add(CreateGlassCard(ansStack, new Thickness(12)));
+            }
+            else
+            {
+                foreach (var msg in _ai.History.TakeLast(4))
+                {
+                    bool isUser = msg.Role == "user";
+                    var st = new StackPanel();
+                    st.Children.Add(new TextBlock { Text = isUser ? (msg.HasImage ? "你 · 含屏幕截图" : "你") : "AI 回复", Foreground = isUser ? BrushAccent : BrushTextSecondary, FontSize = 11, Margin = new Thickness(0, 0, 0, 4) });
+                    st.Children.Add(new TextBlock { Text = msg.Text, Foreground = BrushTextPrimary, FontSize = 12.5, LineHeight = 19, TextWrapping = TextWrapping.Wrap });
+                    PanelContent.Children.Add(CreateGlassCard(st, new Thickness(12, 10, 12, 10)));
+                }
+            }
+            return;
+        }
+
+        // Empty welcome card with 1-click Screen Vision prompt
+        var welcome = new StackPanel();
+        welcome.Children.Add(new TextBlock { Text = "灵动岛 AI 识图助手", Foreground = BrushTextPrimary, FontSize = 14, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 6) });
+        welcome.Children.Add(new TextBlock
+        {
+            Text = "• 随时按 Alt+Space 召唤灵动岛，直接打字提问\n• 左键点「看屏幕」一键截当前屏幕，右键可精准框选区域\n• 支持 OpenAI / DeepSeek / 通义千问 VL / 智谱 GLM-4V / Gemini / Ollama",
+            Foreground = BrushTextSecondary,
+            FontSize = 12,
+            LineHeight = 20,
+            TextWrapping = TextWrapping.Wrap
+        });
+        PanelContent.Children.Add(CreateGlassCard(welcome));
+    }
+
+    // ==================== 1. Apple Bento 控制中心 ====================
     private void LoadControlCenterPanel()
     {
-        PanelContent.Children.Add(CreateSectionHeader("搜索与效率"));
+        int gen = _panelGeneration;
 
-        var searchGrid = new Grid();
-        searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var searchBox = new TextBox { Height = 34, ToolTip = "输入关键词后按 Enter 使用 Bing 搜索" };
-        var searchBtn = new Button { Content = CreateIconLabel("\uE721", "搜索", 12), Height = 34, Background = BrushNavSelected, BorderBrush = BrushCardBorder, Padding = new Thickness(13, 0, 13, 0), Margin = new Thickness(8, 0, 0, 0) };
+        // ROW 1: 2-Column Apple Control Center Hero Bento Grid
+        var heroGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+        heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.05, GridUnitType.Star) });
+        heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+        heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        // Left Bento Tile: Connectivity (Wi-Fi + Bluetooth circular Apple toggles)
+        var connGrid = new Grid();
+        connGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        connGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var radioButtonsGrid = new Grid { Margin = new Thickness(0, 2, 0, 10) };
+        radioButtonsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        radioButtonsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var (wifiCircle, wifiStatusTxt, wifiPanel) = CreateBentoRadioCircle("Wi-Fi", "\uE701", "读取中");
+        var (btCircle, btStatusTxt, btPanel) = CreateBentoRadioCircle("蓝牙", "\uE702", "读取中");
+        Grid.SetColumn(btPanel, 1);
+        radioButtonsGrid.Children.Add(wifiPanel);
+        radioButtonsGrid.Children.Add(btPanel);
+
+        var connFooter = new Button
+        {
+            Content = CreateIconLabel("\uE701", "网络与蓝牙详情", 11, BrushTextSecondary),
+            Background = Freeze(new SolidColorBrush(Color.FromArgb(18, 255, 255, 255))),
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(10, 5, 10, 5),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Center
+        };
+        connFooter.Click += (_, _) => OpenPanel("连接");
+        Grid.SetRow(connFooter, 1);
+
+        connGrid.Children.Add(radioButtonsGrid);
+        connGrid.Children.Add(connFooter);
+        var connCard = CreateGlassCard(connGrid, new Thickness(12));
+        connCard.Margin = new Thickness(0);
+        heroGrid.Children.Add(connCard);
+
+        // Async hydrate Wi-Fi & Bluetooth live states without blocking UI
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var access = await Radio.RequestAccessAsync();
+                if (access != RadioAccessStatus.Allowed)
+                {
+                    _ = Dispatcher.BeginInvoke(() => { wifiStatusTxt.Text = "需授权"; btStatusTxt.Text = "需授权"; });
+                    return;
+                }
+                var radios = await Radio.GetRadiosAsync();
+                var wifi = radios.FirstOrDefault(r => r.Kind == RadioKind.WiFi);
+                var bt = radios.FirstOrDefault(r => r.Kind == RadioKind.Bluetooth);
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (gen != _panelGeneration) return;
+                    BindBentoRadio(wifiCircle, wifiStatusTxt, wifi);
+                    BindBentoRadio(btCircle, btStatusTxt, bt);
+                });
+            }
+            catch { }
+        });
+
+        // Right Column: Stacked Focus Pomodoro Tile + Screenshot/Translate Quick Tiles
+        var rightCol = new Grid();
+        rightCol.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        rightCol.RowDefinitions.Add(new RowDefinition { Height = new GridLength(10) });
+        rightCol.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        // Top-right tile: Focus Pomodoro
+        var pomoRow = new Grid { Cursor = Cursors.Hand };
+        pomoRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        pomoRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        pomoRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        pomoRow.Children.Add(CreateIosIconBadge("\uE916", _isPomoRunning ? Color.FromRgb(255, 69, 58) : Color.FromRgb(255, 159, 10), 32, 14, solidFill: _isPomoRunning));
+        var pomoTexts = new StackPanel { Margin = new Thickness(10, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
+        pomoTexts.Children.Add(new TextBlock { Text = _isPomoRunning ? "专注进行中" : "专注番茄钟", Foreground = BrushTextPrimary, FontSize = 12.5, FontWeight = FontWeights.SemiBold });
+        pomoTexts.Children.Add(new TextBlock { Text = _isPomoRunning ? "点击结束计时" : "一键开始 25 分钟", Foreground = BrushTextSecondary, FontSize = 10.5, Margin = new Thickness(0, 1, 0, 0) });
+        Grid.SetColumn(pomoTexts, 1);
+        pomoRow.Children.Add(pomoTexts);
+
+        var pomoCard = CreateGlassCard(pomoRow, new Thickness(11, 10, 11, 10));
+        pomoCard.Margin = new Thickness(0);
+        pomoCard.Cursor = Cursors.Hand;
+        pomoCard.MouseEnter += (_, _) => pomoCard.Background = BentoCardHoverBrush;
+        pomoCard.MouseLeave += (_, _) => pomoCard.Background = BentoCardSurfaceBrush;
+        pomoCard.MouseLeftButtonDown += (_, _) =>
+        {
+            if (_isPomoRunning) { _isPomoRunning = false; _pomoTimer.Stop(); UpdateClock(); }
+            else { StartPomodoro(25); }
+            OpenPanel("控制");
+        };
+        rightCol.Children.Add(pomoCard);
+
+        // Bottom-right split tiles: Screenshot & Clipboard Translate
+        var splitTools = new Grid();
+        splitTools.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        splitTools.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+        splitTools.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var snapTile = CreateMiniBentoAction("\uE78B", "截图", Color.FromRgb(191, 90, 242), () =>
+        {
+            try { Process.Start(new ProcessStartInfo("ms-screenclip:") { UseShellExecute = true }); }
+            catch { ShowPanelInlineToast("无法启动系统截图"); }
+        });
+        splitTools.Children.Add(snapTile);
+
+        var transTile = CreateMiniBentoAction("\uE774", "翻译", Color.FromRgb(48, 209, 88), async () =>
+        {
+            try
+            {
+                string txt = Clipboard.GetText().Trim();
+                if (string.IsNullOrEmpty(txt)) { ShowPanelInlineToast("剪贴板中没有文本"); return; }
+                ShowPanelInlineToast("正在翻译剪贴板…");
+                string res = await TranslateTextAsync(txt);
+                ShowPanelInlineToast($"翻译：{res}");
+            }
+            catch { ShowPanelInlineToast("无法读取剪贴板"); }
+        });
+        Grid.SetColumn(transTile, 2);
+        splitTools.Children.Add(transTile);
+
+        Grid.SetRow(splitTools, 2);
+        rightCol.Children.Add(splitTools);
+
+        Grid.SetColumn(rightCol, 2);
+        heroGrid.Children.Add(rightCol);
+        PanelContent.Children.Add(heroGrid);
+
+        // ROW 2: Spotlight-style Search Bar
+        var spotGrid = new Grid();
+        spotGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        spotGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        spotGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        spotGrid.Children.Add(new TextBlock
+        {
+            Text = "\uE721",
+            FontFamily = new FontFamily("Segoe MDL2 Assets"),
+            FontSize = 13,
+            Foreground = BrushTextSecondary,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(4, 0, 8, 0)
+        });
+        var searchBox = new TextBox
+        {
+            Height = 30,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0, 4, 4, 4),
+            ToolTip = "输入关键词后按 Enter 搜索"
+        };
+        var searchGoBtn = new Button { Content = "搜索", FontSize = 11.5, Padding = new Thickness(11, 4, 11, 4), Background = BrushNavSelected, BorderThickness = new Thickness(0) };
         void DoSearch()
         {
             string q = searchBox.Text.Trim();
@@ -243,84 +749,70 @@ public partial class MainWindow
         }
         searchBox.GotFocus += (_, _) => Activate();
         searchBox.KeyDown += (_, e) => { if (e.Key == Key.Enter) { DoSearch(); e.Handled = true; } };
-        searchBtn.Click += (_, _) => DoSearch();
-        Grid.SetColumn(searchBtn, 1);
-        searchGrid.Children.Add(searchBox);
-        searchGrid.Children.Add(searchBtn);
-        PanelContent.Children.Add(CreateGlassCard(searchGrid, new Thickness(11)));
+        searchGoBtn.Click += (_, _) => DoSearch();
+        Grid.SetColumn(searchBox, 1);
+        Grid.SetColumn(searchGoBtn, 2);
+        spotGrid.Children.Add(searchBox);
+        spotGrid.Children.Add(searchGoBtn);
+        PanelContent.Children.Add(CreateGlassCard(spotGrid, new Thickness(10, 6, 8, 6)));
 
-        // Quick tools row with clean monochrome Fluent glyphs
-        var quickWrap = new WrapPanel();
+        // ROW 3: macOS Control Center-style Inline Volume & Brightness Sliders
+        var sliderStyle = (Style)FindResource("AppleSliderStyle");
+        var slidersStack = new StackPanel();
 
-        var snapBtn = new Button { Content = CreateIconLabel("\uE78B", "截图", 12), Padding = new Thickness(12, 7, 12, 7), Margin = new Thickness(0, 0, 8, 8) };
-        snapBtn.Click += (_, _) => { try { Process.Start(new ProcessStartInfo("ms-screenclip:") { UseShellExecute = true }); } catch { ShowPanelInlineToast("无法启动系统截图"); } };
-        quickWrap.Children.Add(snapBtn);
+        double curVol = _sysMonitor.GetCurrentVolume();
+        var volVal = new TextBlock { Text = $"{curVol:F0}%", Foreground = BrushTextSecondary, FontSize = 11, FontFamily = new FontFamily("Bahnschrift"), VerticalAlignment = VerticalAlignment.Center, Width = 32, TextAlignment = TextAlignment.Right };
+        var volRow = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+        volRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        volRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        volRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        volRow.Children.Add(new TextBlock { Text = "\uE767", FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 13, Foreground = BrushTextPrimary, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 10, 0) });
+        var volSlider = new Slider { Style = sliderStyle, Minimum = 0, Maximum = 100, Value = curVol };
+        volSlider.ValueChanged += (_, e) => { _sysMonitor.SetVolume(e.NewValue); volVal.Text = $"{e.NewValue:F0}%"; };
+        Grid.SetColumn(volSlider, 1);
+        Grid.SetColumn(volVal, 2);
+        volRow.Children.Add(volSlider);
+        volRow.Children.Add(volVal);
+        slidersStack.Children.Add(volRow);
 
-        var transBtn = new Button { Content = CreateIconLabel("\uE774", "翻译剪贴板", 12), Padding = new Thickness(12, 7, 12, 7), Margin = new Thickness(0, 0, 8, 8) };
-        transBtn.Click += async (_, _) =>
+        var brightVal = new TextBlock { Text = "--", Foreground = BrushTextSecondary, FontSize = 11, FontFamily = new FontFamily("Bahnschrift"), VerticalAlignment = VerticalAlignment.Center, Width = 32, TextAlignment = TextAlignment.Right };
+        var brightRow = new Grid();
+        brightRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        brightRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        brightRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        brightRow.Children.Add(new TextBlock { Text = "\uE706", FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 13, Foreground = Freeze(new SolidColorBrush(Color.FromRgb(251, 191, 36))), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 10, 0) });
+        var brightSlider = new Slider { Style = sliderStyle, Minimum = 0, Maximum = 100, Value = 50, IsEnabled = false };
+        brightSlider.ValueChanged += (_, e) => { if (!brightSlider.IsEnabled) return; brightVal.Text = $"{e.NewValue:F0}%"; _sysMonitor.SetBrightnessDebounced((int)e.NewValue); };
+        Grid.SetColumn(brightSlider, 1);
+        Grid.SetColumn(brightVal, 2);
+        brightRow.Children.Add(brightSlider);
+        brightRow.Children.Add(brightVal);
+        slidersStack.Children.Add(brightRow);
+
+        _ = SystemMonitorService.GetBrightnessAsync().ContinueWith(t =>
         {
-            try
+            int b = t.Result;
+            _ = Dispatcher.BeginInvoke(() =>
             {
-                string txt = Clipboard.GetText().Trim();
-                if (string.IsNullOrEmpty(txt)) { ShowPanelInlineToast("剪贴板中没有文本"); return; }
-                transBtn.IsEnabled = false;
-                transBtn.Content = "翻译中…";
-                string res = await TranslateTextAsync(txt);
-                ShowPanelInlineToast($"翻译结果：{res}");
-            }
-            catch { ShowPanelInlineToast("无法读取剪贴板"); }
-            finally { transBtn.IsEnabled = true; transBtn.Content = CreateIconLabel("\uE774", "翻译剪贴板", 12); }
-        };
-        quickWrap.Children.Add(transBtn);
+                if (gen != _panelGeneration) return;
+                if (b >= 0) { brightVal.Text = $"{b}%"; brightSlider.Value = b; brightSlider.IsEnabled = true; }
+                else brightVal.Text = "N/A";
+            });
+        });
+        PanelContent.Children.Add(CreateGlassCard(slidersStack, new Thickness(12, 10, 12, 10)));
 
+        // ROW 4: Compact Bottom Action Strip (Recycle Bin + Clipboard History if enabled)
         bool recycleArmed = false;
-        var recycleBtn = new Button { Content = CreateIconLabel("\uE74D", "清空回收站", 12), Padding = new Thickness(12, 7, 12, 7), Margin = new Thickness(0, 0, 8, 8) };
+        var recycleBtn = new Button { Content = CreateIconLabel("\uE74D", "清空回收站", 11.5, BrushTextSecondary), Padding = new Thickness(12, 6, 12, 6), HorizontalAlignment = HorizontalAlignment.Left };
         recycleBtn.Click += (_, _) =>
         {
-            if (!recycleArmed)
-            {
-                recycleArmed = true;
-                recycleBtn.Content = "再次点击确认清空";
-                recycleBtn.Background = BrushDanger;
-                return;
-            }
+            if (!recycleArmed) { recycleArmed = true; recycleBtn.Content = "再次点击确认清空"; recycleBtn.Background = BrushDanger; return; }
             recycleArmed = false;
-            recycleBtn.Content = CreateIconLabel("\uE74D", "清空回收站", 12);
+            recycleBtn.Content = CreateIconLabel("\uE74D", "清空回收站", 11.5, BrushTextSecondary);
             recycleBtn.Background = BrushCardBg;
             ShowPanelInlineToast(SystemMonitorService.EmptyRecycleBin() ? "回收站已清空" : "回收站为空或无法清空");
         };
-        quickWrap.Children.Add(recycleBtn);
-        PanelContent.Children.Add(CreateGlassCard(quickWrap, new Thickness(11, 11, 11, 3)));
-
-        // Focus Pomodoro
-        PanelContent.Children.Add(CreateSectionHeader("专注计时"));
-        var pomoStack = new StackPanel { Orientation = Orientation.Horizontal };
-        if (_isPomoRunning)
-        {
-            pomoStack.Children.Add(CreateIconLabel("\uE916", "专注倒计时进行中", 12.5));
-            var stopBtn = new Button { Content = "结束", Background = BrushDanger, Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(12, 0, 0, 0) };
-            stopBtn.Click += (_, _) => { _isPomoRunning = false; _pomoTimer.Stop(); UpdateClock(); OpenPanel("快捷"); };
-            pomoStack.Children.Add(stopBtn);
-        }
-        else
-        {
-            var minsBox = new TextBox { Text = "25", Width = 52, Height = 32, TextAlignment = TextAlignment.Center, Padding = new Thickness(4) };
-            minsBox.GotFocus += (_, _) => Activate();
-            pomoStack.Children.Add(minsBox);
-            pomoStack.Children.Add(new TextBlock { Text = "分钟", Foreground = BrushTextSecondary, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 12, 0) });
-            var startBtn = new Button { Content = CreateIconLabel("\uE768", "开始专注", 12), Background = BrushNavSelected, Padding = new Thickness(13, 6, 13, 6) };
-            startBtn.Click += (_, _) =>
-            {
-                if (int.TryParse(minsBox.Text, out int m) && m is > 0 and <= 180)
-                {
-                    StartPomodoro(m);
-                    OpenPanel("快捷");
-                }
-                else ShowPanelInlineToast("请输入 1 到 180 之间的分钟数");
-            };
-            pomoStack.Children.Add(startBtn);
-        }
-        PanelContent.Children.Add(CreateGlassCard(pomoStack, new Thickness(11)));
+        PanelContent.Children.Add(recycleBtn);
 
         if (_config.Current.ClipboardHistory)
         {
@@ -344,6 +836,74 @@ public partial class MainWindow
             }
             PanelContent.Children.Add(CreateGlassCard(clipStack, new Thickness(10)));
         }
+    }
+
+    private static (Border Circle, TextBlock Status, StackPanel Container) CreateBentoRadioCircle(string title, string glyph, string initStatus)
+    {
+        var circle = new Border
+        {
+            Width = 42,
+            Height = 42,
+            CornerRadius = new CornerRadius(21),
+            Background = BrushHoverBg,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Cursor = Cursors.Hand,
+            Child = new TextBlock
+            {
+                Text = glyph,
+                FontFamily = new FontFamily("Segoe MDL2 Assets"),
+                FontSize = 16,
+                Foreground = Brushes.White,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+        var status = new TextBlock { Text = initStatus, Foreground = BrushTextSecondary, FontSize = 10.5, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2, 0, 0) };
+        var stack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
+        stack.Children.Add(circle);
+        stack.Children.Add(new TextBlock { Text = title, Foreground = BrushTextPrimary, FontSize = 11.5, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 6, 0, 0) });
+        stack.Children.Add(status);
+        return (circle, status, stack);
+    }
+
+    private void BindBentoRadio(Border circle, TextBlock statusTxt, Radio? radio)
+    {
+        if (radio == null) { statusTxt.Text = "无硬件"; circle.IsEnabled = false; return; }
+        void Refresh()
+        {
+            bool on = radio.State == RadioState.On;
+            circle.Background = on ? BrushAccent : BrushHoverBg;
+            statusTxt.Text = on ? "已开启" : "已关闭";
+            statusTxt.Foreground = on ? BrushTextPrimary : BrushTextSecondary;
+        }
+        Refresh();
+        circle.MouseLeftButtonDown += async (_, _) =>
+        {
+            circle.IsEnabled = false;
+            try
+            {
+                bool cur = radio.State == RadioState.On;
+                await radio.SetStateAsync(cur ? RadioState.Off : RadioState.On);
+                Refresh();
+            }
+            catch { }
+            finally { circle.IsEnabled = true; }
+        };
+    }
+
+    private static Border CreateMiniBentoAction(string glyph, string label, Color color, Action onClick)
+    {
+        var stack = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        stack.Children.Add(CreateIosIconBadge(glyph, color, 26, 12));
+        stack.Children.Add(new TextBlock { Text = label, Foreground = BrushTextPrimary, FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(7, 0, 0, 0) });
+
+        var card = CreateGlassCard(stack, new Thickness(8, 10, 8, 10));
+        card.Margin = new Thickness(0);
+        card.Cursor = Cursors.Hand;
+        card.MouseEnter += (_, _) => card.Background = BentoCardHoverBrush;
+        card.MouseLeave += (_, _) => card.Background = BentoCardSurfaceBrush;
+        card.MouseLeftButtonDown += (_, _) => onClick();
+        return card;
     }
 
     private static async Task<string> TranslateTextAsync(string text)
@@ -402,7 +962,11 @@ public partial class MainWindow
                     dragAllDown = false;
                     var paths = _fileShelf.GetAllValidPaths();
                     if (paths.Length > 0)
-                        DragDrop.DoDragDrop(dragAllBadge, new DataObject(DataFormats.FileDrop, paths), DragDropEffects.Copy);
+                    {
+                        _isInternalDragOut = true;
+                        try { DragDrop.DoDragDrop(dragAllBadge, new DataObject(DataFormats.FileDrop, paths), DragDropEffects.Copy); }
+                        finally { _isInternalDragOut = false; }
+                    }
                 }
             };
             actions.Children.Add(dragAllBadge);
@@ -417,13 +981,24 @@ public partial class MainWindow
 
         if (items.Count == 0)
         {
-            var emptyStack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 22, 0, 22) };
+            var dropHost = new Grid { Margin = new Thickness(0, 0, 0, 4) };
+            dropHost.Children.Add(new System.Windows.Shapes.Rectangle
+            {
+                RadiusX = 16,
+                RadiusY = 16,
+                Stroke = Freeze(new SolidColorBrush(Color.FromArgb(110, 96, 165, 250))),
+                StrokeThickness = 1.2,
+                StrokeDashArray = new DoubleCollection { 4, 3 },
+                Fill = Freeze(new SolidColorBrush(Color.FromArgb(18, 10, 132, 255)))
+            });
+
+            var emptyStack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(16, 22, 16, 22) };
             emptyStack.Children.Add(new TextBlock
             {
                 Text = "\uE896",
                 FontFamily = new FontFamily("Segoe MDL2 Assets"),
                 FontSize = 28,
-                Foreground = BrushTextSecondary,
+                Foreground = Freeze(new SolidColorBrush(Color.FromRgb(96, 165, 250))),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(0, 0, 0, 8)
             });
@@ -437,10 +1012,12 @@ public partial class MainWindow
             });
             emptyStack.Children.Add(new TextBlock
             {
-                Text = "切换窗口后，按住文件即可直接拖入微信、QQ 或浏览器上传框",
+                Text = "拖动桌面/资源管理器文件时灵动岛也会自动弹出，随时拖入跨窗口发送",
                 Foreground = BrushTextSecondary,
-                FontSize = 11.5,
+                FontSize = 11.2,
                 Margin = new Thickness(0, 4, 0, 12),
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center
             });
             var pickBtn = new Button { Content = CreateIconLabel("\uE8E5", "选择文件加入暂存", 11.5), Padding = new Thickness(12, 6, 12, 6), HorizontalAlignment = HorizontalAlignment.Center };
@@ -451,9 +1028,54 @@ public partial class MainWindow
                     _fileShelf.AddFiles(dlg.FileNames);
             };
             emptyStack.Children.Add(pickBtn);
-            PanelContent.Children.Add(CreateGlassCard(emptyStack));
+            dropHost.Children.Add(emptyStack);
+            PanelContent.Children.Add(dropHost);
             return;
         }
+
+        // Persistent compact drop zone bar even when files are already staged
+        var compactDropHost = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+        compactDropHost.Children.Add(new System.Windows.Shapes.Rectangle
+        {
+            RadiusX = 14,
+            RadiusY = 14,
+            Stroke = Freeze(new SolidColorBrush(Color.FromArgb(100, 96, 165, 250))),
+            StrokeThickness = 1.1,
+            StrokeDashArray = new DoubleCollection { 4, 3 },
+            Fill = Freeze(new SolidColorBrush(Color.FromArgb(16, 10, 132, 255)))
+        });
+        var compactRow = new Grid { Margin = new Thickness(12, 9, 10, 9) };
+        compactRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        compactRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var dropHint = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        dropHint.Children.Add(new TextBlock
+        {
+            Text = "\uE896",
+            FontFamily = new FontFamily("Segoe MDL2 Assets"),
+            FontSize = 14,
+            Foreground = Freeze(new SolidColorBrush(Color.FromRgb(96, 165, 250))),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0)
+        });
+        dropHint.Children.Add(new TextBlock
+        {
+            Text = "拖入更多文件到此处暂存",
+            Foreground = BrushTextPrimary,
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        compactRow.Children.Add(dropHint);
+        var addMoreBtn = new Button { Content = "+ 添加文件", FontSize = 11, Padding = new Thickness(9, 4, 9, 4) };
+        addMoreBtn.Click += (_, _) =>
+        {
+            var dlg = new Microsoft.Win32.OpenFileDialog { Multiselect = true, Title = "选择要暂存到灵动岛的文件" };
+            if (dlg.ShowDialog() == true && dlg.FileNames.Length > 0)
+                _fileShelf.AddFiles(dlg.FileNames);
+        };
+        Grid.SetColumn(addMoreBtn, 1);
+        compactRow.Children.Add(addMoreBtn);
+        compactDropHost.Children.Add(compactRow);
+        PanelContent.Children.Add(compactDropHost);
 
         foreach (var item in items)
         {
@@ -514,7 +1136,11 @@ public partial class MainWindow
                 {
                     isDown = false;
                     if (System.IO.File.Exists(captured.FullPath) || System.IO.Directory.Exists(captured.FullPath))
-                        DragDrop.DoDragDrop(card, new DataObject(DataFormats.FileDrop, new[] { captured.FullPath }), DragDropEffects.Copy);
+                    {
+                        _isInternalDragOut = true;
+                        try { DragDrop.DoDragDrop(card, new DataObject(DataFormats.FileDrop, new[] { captured.FullPath }), DragDropEffects.Copy); }
+                        finally { _isInternalDragOut = false; }
+                    }
                     else
                         ShowPanelInlineToast("原文件已移动或删除");
                 }
@@ -640,12 +1266,37 @@ public partial class MainWindow
 
         Grid.SetColumn(infoStack, 1);
         trackGrid.Children.Add(infoStack);
-        PanelContent.Children.Add(CreateGlassCard(trackGrid, new Thickness(12)));
 
-        // Controls row (always enabled: SMTC + SendInput media-key fallback!)
+        // Ambient radial album-cover glow card (Apple Music style)
+        Color glow = _currentAlbumAccent;
+        var trackCard = new Border
+        {
+            CornerRadius = new CornerRadius(18),
+            BorderBrush = BentoCardBorderBrush,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(13),
+            Margin = new Thickness(0, 0, 0, 12),
+            Background = Freeze(new RadialGradientBrush
+            {
+                GradientOrigin = new Point(0.18, 0.25),
+                Center = new Point(0.18, 0.25),
+                RadiusX = 0.85,
+                RadiusY = 1.1,
+                GradientStops = new GradientStopCollection
+                {
+                    new GradientStop(Color.FromArgb(88, glow.R, glow.G, glow.B), 0.0),
+                    new GradientStop(Color.FromRgb(22, 24, 33), 0.65),
+                    new GradientStop(Color.FromRgb(17, 19, 26), 1.0)
+                }
+            }),
+            Child = trackGrid
+        };
+        PanelContent.Children.Add(trackCard);
+
+        // Controls row (iconic Apple Music pure-white Play/Pause circle!)
         var ctrlRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 10) };
         var btnPrev = CreateRoundMediaBtn("\uE892", 38, isPrimary: false);
-        var btnPlay = CreateRoundMediaBtn(_mediaState.IsPlaying ? "\uE769" : "\uE768", 46, isPrimary: true);
+        var btnPlay = CreateRoundMediaBtn(_mediaState.IsPlaying ? "\uE769" : "\uE768", 48, isPrimary: true);
         _musicPlayGlyph = (btnPlay.Content as Border)?.Child as TextBlock;
         var btnNext = CreateRoundMediaBtn("\uE893", 38, isPrimary: false);
 
@@ -760,13 +1411,14 @@ public partial class MainWindow
 
     private Button CreateRoundMediaBtn(string glyph, int size, bool isPrimary)
     {
-        var defaultBg = isPrimary ? BrushAccent : BrushCardBg;
-        var border = new Border { Background = defaultBg, CornerRadius = new CornerRadius(size / 2.0) };
+        var defaultBg = isPrimary ? Brushes.White : BrushCardBg;
+        var hoverBg = isPrimary ? Freeze(new SolidColorBrush(Color.FromRgb(232, 236, 242))) : BrushHoverBg;
+        var border = new Border { Background = defaultBg, BorderBrush = isPrimary ? Brushes.Transparent : BrushCardBorder, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(size / 2.0) };
         border.Child = new TextBlock
         {
             Text = glyph,
             FontFamily = new FontFamily("Segoe MDL2 Assets"),
-            Foreground = BrushTextPrimary,
+            Foreground = isPrimary ? Brushes.Black : BrushTextPrimary,
             FontSize = size * 0.36,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
@@ -780,9 +1432,9 @@ public partial class MainWindow
             VerticalContentAlignment = VerticalAlignment.Stretch,
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
-            Margin = new Thickness(8, 0, 8, 0)
+            Margin = new Thickness(9, 0, 9, 0)
         };
-        btn.MouseEnter += (_, _) => border.Background = BrushHoverBg;
+        btn.MouseEnter += (_, _) => border.Background = hoverBg;
         btn.MouseLeave += (_, _) => border.Background = defaultBg;
         return btn;
     }
@@ -1189,9 +1841,34 @@ public partial class MainWindow
     private void LoadWeatherPanel()
     {
         PanelContent.Children.Clear();
-        var locRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(2, 0, 0, 10) };
-        locRow.Children.Add(CreateIconLabel("\uE707", "城市", 12, BrushTextSecondary));
-        var locBox = new TextBox { Text = _config.Current.CustomLocation, Width = 136, Height = 30, Padding = new Thickness(8, 3, 8, 3), FontSize = 12, Margin = new Thickness(8, 0, 0, 0) };
+
+        // Top Sky-Tinted Apple Weather Hero Bento Card
+        Color skyTop = _currentWeather.CurrentCode switch
+        {
+            0 => Color.FromRgb(34, 52, 82),
+            1 or 2 or 3 => Color.FromRgb(32, 40, 58),
+            _ => Color.FromRgb(24, 34, 56)
+        };
+        string weatherGlyph = _currentWeather.CurrentCode switch
+        {
+            0 => "\uE706",
+            1 or 2 or 3 => "\uE753",
+            61 or 63 or 65 or 80 or 81 or 82 or 95 or 96 or 99 => "\uE9C4",
+            71 or 73 or 75 => "\uE9C8",
+            _ => "\uE753"
+        };
+        Color glyphColor = _currentWeather.CurrentCode == 0
+            ? Color.FromRgb(251, 191, 36)
+            : Color.FromRgb(96, 165, 250);
+
+        var heroGrid = new Grid();
+        heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var leftHero = new StackPanel();
+        var cityRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
+        cityRow.Children.Add(new TextBlock { Text = "\uE707", FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 11.5, Foreground = BrushTextSecondary, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 0) });
+        var locBox = new TextBox { Text = _config.Current.CustomLocation, Width = 112, Height = 24, Padding = new Thickness(6, 1, 6, 1), FontSize = 11.5, Background = Freeze(new SolidColorBrush(Color.FromArgb(30, 255, 255, 255))), BorderThickness = new Thickness(0) };
         locBox.GotFocus += (_, _) => Activate();
         void CommitLoc()
         {
@@ -1206,46 +1883,130 @@ public partial class MainWindow
         }
         locBox.KeyDown += (_, e) => { if (e.Key == Key.Enter) { CommitLoc(); Keyboard.ClearFocus(); e.Handled = true; } };
         locBox.LostKeyboardFocus += (_, _) => CommitLoc();
-        locRow.Children.Add(locBox);
-        PanelContent.Children.Add(locRow);
+        cityRow.Children.Add(locBox);
+        leftHero.Children.Add(cityRow);
 
-        var grid = new Grid();
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.25, GridUnitType.Star) });
+        var tempLine = new StackPanel { Orientation = Orientation.Horizontal };
+        tempLine.Children.Add(new TextBlock { Text = $"{_currentWeather.CurrentTemp}°", Foreground = BrushTextPrimary, FontSize = 46, FontWeight = FontWeights.Light, FontFamily = new FontFamily("Bahnschrift") });
+        tempLine.Children.Add(new TextBlock { Text = GetWeatherDesc(_currentWeather.CurrentCode), Foreground = BrushTextSecondary, FontSize = 15, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(10, 0, 0, 9) });
+        leftHero.Children.Add(tempLine);
 
-        var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        left.Children.Add(new TextBlock { Text = $"{_currentWeather.CurrentTemp}°", Foreground = BrushTextPrimary, FontSize = 50, FontWeight = FontWeights.Light, FontFamily = new FontFamily("Bahnschrift") });
-        left.Children.Add(new TextBlock { Text = GetWeatherDesc(_currentWeather.CurrentCode), Foreground = BrushTextPrimary, FontSize = 15, Margin = new Thickness(0, 0, 0, 6) });
-        left.Children.Add(new TextBlock { Text = $"湿度 {_currentWeather.Humidity}%  ·  风速 {_currentWeather.WindSpeed} km/h", Foreground = BrushTextSecondary, FontSize = 11.5 });
-        grid.Children.Add(left);
+        var chips = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
+        chips.Children.Add(new Border
+        {
+            Background = Freeze(new SolidColorBrush(Color.FromArgb(28, 255, 255, 255))),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(8, 3, 8, 3),
+            Margin = new Thickness(0, 0, 6, 0),
+            Child = new TextBlock { Text = $"湿度 {_currentWeather.Humidity}%", Foreground = BrushTextPrimary, FontSize = 11 }
+        });
+        chips.Children.Add(new Border
+        {
+            Background = Freeze(new SolidColorBrush(Color.FromArgb(28, 255, 255, 255))),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(8, 3, 8, 3),
+            Child = new TextBlock { Text = $"风速 {_currentWeather.WindSpeed} km/h", Foreground = BrushTextPrimary, FontSize = 11 }
+        });
+        leftHero.Children.Add(chips);
+        heroGrid.Children.Add(leftHero);
 
-        var right = new StackPanel { Margin = new Thickness(12, 0, 0, 0) };
+        var weatherIconBadge = CreateIosIconBadge(weatherGlyph, glyphColor, 54, 26);
+        weatherIconBadge.CornerRadius = new CornerRadius(18);
+        weatherIconBadge.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(weatherIconBadge, 1);
+        heroGrid.Children.Add(weatherIconBadge);
+
+        var heroCard = new Border
+        {
+            CornerRadius = new CornerRadius(18),
+            BorderBrush = BentoCardBorderBrush,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(15, 13, 15, 13),
+            Margin = new Thickness(0, 0, 0, 10),
+            Background = Freeze(new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(1, 1),
+                GradientStops = new GradientStopCollection
+                {
+                    new GradientStop(skyTop, 0.0),
+                    new GradientStop(Color.FromRgb(18, 20, 28), 1.0)
+                }
+            }),
+            Child = heroGrid
+        };
+        PanelContent.Children.Add(heroCard);
+
+        // 6-Day Forecast Card with Apple Weather Colored Temperature Range Bars
+        var forecastStack = new StackPanel();
         if (_currentWeather.Daily.Count > 0)
         {
-            for (int i = 0; i < Math.Min(6, _currentWeather.Daily.Count); i++)
+            var days = _currentWeather.Daily.Take(6).ToList();
+            double weekMin = days.Min(d => d.MinTemp);
+            double weekMax = days.Max(d => d.MaxTemp);
+            double span = Math.Max(1.0, weekMax - weekMin);
+
+            var tempBarGrad = Freeze(new LinearGradientBrush
             {
-                var d = _currentWeather.Daily[i];
-                var row = new Grid { Margin = new Thickness(0, 4, 0, 4) };
+                StartPoint = new Point(0, 0.5),
+                EndPoint = new Point(1, 0.5),
+                GradientStops = new GradientStopCollection
+                {
+                    new GradientStop(Color.FromRgb(56, 189, 248), 0.0),
+                    new GradientStop(Color.FromRgb(251, 191, 36), 0.55),
+                    new GradientStop(Color.FromRgb(251, 113, 133), 1.0)
+                }
+            });
+
+            for (int i = 0; i < days.Count; i++)
+            {
+                var d = days[i];
+                var row = new Grid { Margin = new Thickness(0, 5, 0, 5) };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(48) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(70) });
-                row.Children.Add(new TextBlock { Text = FormatDate(d.Date, i), Foreground = BrushTextPrimary, FontSize = 12 });
-                var desc = new TextBlock { Text = GetWeatherDesc(d.Code), Foreground = BrushTextSecondary, FontSize = 11.5, HorizontalAlignment = HorizontalAlignment.Center };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
+
+                row.Children.Add(new TextBlock { Text = FormatDate(d.Date, i), Foreground = BrushTextPrimary, FontSize = 12, FontWeight = i == 0 ? FontWeights.SemiBold : FontWeights.Normal, VerticalAlignment = VerticalAlignment.Center });
+
+                var desc = new TextBlock { Text = GetWeatherDesc(d.Code), Foreground = BrushTextSecondary, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
                 Grid.SetColumn(desc, 1);
-                var temps = new TextBlock { Text = $"{d.MaxTemp}° / {d.MinTemp}°", Foreground = BrushTextPrimary, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Right };
-                Grid.SetColumn(temps, 2);
+
+                var minTxt = new TextBlock { Text = $"{d.MinTemp}°", Foreground = BrushTextSecondary, FontSize = 11.5, FontFamily = new FontFamily("Bahnschrift"), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+                Grid.SetColumn(minTxt, 2);
+
+                // Dynamic proportional range bar (110px track)
+                const double trackW = 110;
+                double leftFrac = (d.MinTemp - weekMin) / span;
+                double widthFrac = Math.Max(0.16, (d.MaxTemp - d.MinTemp) / span);
+                var barHost = new Grid { Width = trackW, Height = 5, VerticalAlignment = VerticalAlignment.Center };
+                barHost.Children.Add(new Border { Background = Freeze(new SolidColorBrush(Color.FromArgb(30, 255, 255, 255))), CornerRadius = new CornerRadius(2.5) });
+                barHost.Children.Add(new Border
+                {
+                    Background = tempBarGrad,
+                    CornerRadius = new CornerRadius(2.5),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Width = Math.Min(trackW, trackW * widthFrac),
+                    Margin = new Thickness(Math.Clamp(trackW * leftFrac, 0, trackW - 18), 0, 0, 0)
+                });
+                Grid.SetColumn(barHost, 3);
+
+                var maxTxt = new TextBlock { Text = $"{d.MaxTemp}°", Foreground = BrushTextPrimary, FontSize = 11.5, FontFamily = new FontFamily("Bahnschrift"), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+                Grid.SetColumn(maxTxt, 4);
+
                 row.Children.Add(desc);
-                row.Children.Add(temps);
-                right.Children.Add(row);
+                row.Children.Add(minTxt);
+                row.Children.Add(barHost);
+                row.Children.Add(maxTxt);
+                forecastStack.Children.Add(row);
             }
         }
         else
         {
-            right.Children.Add(new TextBlock { Text = "正在获取天气预报…", Foreground = BrushTextSecondary, FontSize = 12 });
+            forecastStack.Children.Add(new TextBlock { Text = "正在获取未来天气预报…", Foreground = BrushTextSecondary, FontSize = 12 });
         }
-        Grid.SetColumn(right, 1);
-        grid.Children.Add(right);
-        PanelContent.Children.Add(CreateGlassCard(grid));
+        PanelContent.Children.Add(CreateGlassCard(forecastStack, new Thickness(14, 10, 14, 10)));
     }
 
     private static string GetWeatherDesc(int code) => code switch
@@ -1490,10 +2251,10 @@ public partial class MainWindow
             _config.Current.EnableGlassRefraction = v;
             _config.Save();
             ApplyGlassThemeSettings();
-        }));
+        }, "\uE790", Color.FromRgb(191, 90, 242)));
         PanelContent.Children.Add(CreateGlassCard(glassStack, new Thickness(12)));
 
-        // Message & behavior settings
+        // Message & behavior settings with iOS Settings-style colored icon badges
         PanelContent.Children.Add(CreateSectionHeader("微信 / QQ 与行为"));
         var behaviorStack = new StackPanel();
         behaviorStack.Children.Add(CreateToggleRow("消息通知上岛打断", () => _config.Current.NotificationInterrupt, v =>
@@ -1501,37 +2262,97 @@ public partial class MainWindow
             _config.Current.NotificationInterrupt = v;
             _messages.InterruptEnabled = v;
             _config.Save();
-        }));
+        }, "\uEA8F", Color.FromRgb(255, 69, 58)));
         behaviorStack.Children.Add(CreateToggleRow("微信 / QQ 辅助弹窗感知（无侵入）", () => _config.Current.WeChatQQAssistEnabled, v =>
         {
             _config.Current.WeChatQQAssistEnabled = v;
             _messages.AssistEnabled = v;
             _config.Save();
-        }));
+        }, "\uE8BD", Color.FromRgb(7, 193, 96)));
         behaviorStack.Children.Add(CreateToggleRow("硬件微提醒（充电 / 大小写 / 蓝牙耳机）", () => _config.Current.HardwareAlertsEnabled, v =>
         {
             _config.Current.HardwareAlertsEnabled = v;
             _hwAlerts.Enabled = v;
             _config.Save();
-        }));
+        }, "\uE945", Color.FromRgb(255, 159, 10)));
+        behaviorStack.Children.Add(CreateToggleRow("平常自动隐藏（顶边触碰 / Alt+Space 召唤）", () => _config.Current.AutoHideEnabled, v =>
+        {
+            _config.Current.AutoHideEnabled = v;
+            _config.Save();
+            UpdateAutoHideVisibility();
+        }, "\uED1A", Color.FromRgb(167, 139, 250)));
+        behaviorStack.Children.Add(CreateToggleRow("录屏 / 截屏时隐藏灵动岛", () => _config.Current.HideFromCapture, v =>
+        {
+            _config.Current.HideFromCapture = v;
+            _config.Save();
+            ApplyGlassThemeSettings();
+        }, "\uE722", Color.FromRgb(100, 116, 139)));
         behaviorStack.Children.Add(CreateToggleRow("全屏应用时自动隐藏", () => _config.Current.FullScreenHide, v =>
         {
             _config.Current.FullScreenHide = v;
             _config.Save();
             OnSystemTick();
-        }));
+        }, "\uE740", Color.FromRgb(94, 92, 230)));
         behaviorStack.Children.Add(CreateToggleRow("开机自动启动", () => _isStartupEnabled, v =>
         {
             if (_config.SetStartup(v)) _isStartupEnabled = v;
             else ShowPanelInlineToast("无法修改开机启动项");
-        }));
+        }, "\uE7E8", Color.FromRgb(10, 132, 255)));
         behaviorStack.Children.Add(CreateToggleRow("记录本次剪贴板历史", () => _config.Current.ClipboardHistory, v =>
         {
             _config.Current.ClipboardHistory = v;
             if (!v) _clipboardHistory.Clear();
             _config.Save();
-        }));
+        }, "\uE77F", Color.FromRgb(48, 176, 199)));
         PanelContent.Children.Add(CreateGlassCard(behaviorStack, new Thickness(12)));
+
+        // AI Assistant API Configuration Bento Card
+        PanelContent.Children.Add(CreateSectionHeader("AI 助手配置（支持识图）"));
+        var aiStack = new StackPanel();
+        var presetWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        var urlBox = new TextBox { Text = _config.Current.AiApiBaseUrl, Height = 34, FontSize = 12, Margin = new Thickness(0, 0, 0, 8), ToolTip = "OpenAI 兼容 API Base URL" };
+        var modelBox = new TextBox { Text = _config.Current.AiModel, Height = 34, FontSize = 12, Margin = new Thickness(0, 0, 0, 8), ToolTip = "模型名称（如 gpt-4o-mini / qwen-vl-max / glm-4v-flash）" };
+        var keyBox = new TextBox { Text = _config.Current.AiApiKey, Height = 34, FontSize = 12, ToolTip = "API Key（仅保存在本地 config.json）" };
+
+        urlBox.GotFocus += (_, _) => Activate();
+        modelBox.GotFocus += (_, _) => Activate();
+        keyBox.GotFocus += (_, _) => Activate();
+
+        foreach (var p in AiAssistantService.Presets)
+        {
+            var preset = p;
+            var pBtn = new Button { Content = preset.Name, FontSize = 11, Padding = new Thickness(9, 4, 9, 4), Margin = new Thickness(0, 0, 6, 6) };
+            pBtn.Click += (_, _) =>
+            {
+                urlBox.Text = preset.BaseUrl;
+                modelBox.Text = preset.DefaultModel;
+                _config.Current.AiApiBaseUrl = preset.BaseUrl;
+                _config.Current.AiModel = preset.DefaultModel;
+                _config.Save();
+                ShowPanelInlineToast($"已填入 {preset.Name} 预设，填写 Key 后即可使用");
+            };
+            presetWrap.Children.Add(pBtn);
+        }
+        aiStack.Children.Add(presetWrap);
+
+        aiStack.Children.Add(new TextBlock { Text = "API 地址", Foreground = BrushTextSecondary, FontSize = 11, Margin = new Thickness(2, 0, 0, 3) });
+        aiStack.Children.Add(urlBox);
+        aiStack.Children.Add(new TextBlock { Text = "模型名称（识图需支持视觉的模型）", Foreground = BrushTextSecondary, FontSize = 11, Margin = new Thickness(2, 0, 0, 3) });
+        aiStack.Children.Add(modelBox);
+        aiStack.Children.Add(new TextBlock { Text = "API Key", Foreground = BrushTextSecondary, FontSize = 11, Margin = new Thickness(2, 0, 0, 3) });
+        aiStack.Children.Add(keyBox);
+
+        var saveAiBtn = new Button { Content = "保存 AI 配置", Background = BrushAccent, BorderThickness = new Thickness(0), Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 9, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
+        saveAiBtn.Click += (_, _) =>
+        {
+            _config.Current.AiApiBaseUrl = urlBox.Text.Trim();
+            _config.Current.AiModel = modelBox.Text.Trim();
+            _config.Current.AiApiKey = keyBox.Text.Trim();
+            _config.Save();
+            ShowPanelInlineToast("AI 配置已保存");
+        };
+        aiStack.Children.Add(saveAiBtn);
+        PanelContent.Children.Add(CreateGlassCard(aiStack, new Thickness(12)));
 
         // Multi-monitor & position offset settings
         PanelContent.Children.Add(CreateSectionHeader("多显示器与位置微调"));
@@ -1742,12 +2563,21 @@ public partial class MainWindow
         PanelContent.Children.Add(CreateGlassCard(sysRow, new Thickness(12, 10, 12, 4)));
     }
 
-    private Grid CreateToggleRow(string label, Func<bool> getter, Action<bool> setter)
+    private Grid CreateToggleRow(string label, Func<bool> getter, Action<bool> setter, string? glyph = null, Color? badgeColor = null)
     {
-        var row = new Grid { Margin = new Thickness(0, 5, 0, 5) };
+        var row = new Grid { Margin = new Thickness(0, 5.5, 0, 5.5) };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        row.Children.Add(new TextBlock { Text = label, Foreground = BrushTextPrimary, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center });
+
+        var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        if (!string.IsNullOrEmpty(glyph) && badgeColor.HasValue)
+        {
+            var badge = CreateIosIconBadge(glyph, badgeColor.Value, 24, 11.5);
+            badge.Margin = new Thickness(0, 0, 9, 0);
+            left.Children.Add(badge);
+        }
+        left.Children.Add(new TextBlock { Text = label, Foreground = BrushTextPrimary, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center });
+        row.Children.Add(left);
 
         var toggle = new CheckBox
         {
