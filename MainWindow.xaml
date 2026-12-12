@@ -84,11 +84,11 @@
             </Setter>
         </Style>
 
-        <!-- Refined Dark Pill Button -->
+        <!-- Refined Minimalist Matte Pill Button -->
         <Style TargetType="Button">
-            <Setter Property="Foreground" Value="#FFFFFF"/>
-            <Setter Property="Background" Value="#FF1A1C24"/>
-            <Setter Property="BorderBrush" Value="#1AFFFFFF"/>
+            <Setter Property="Foreground" Value="#F3F4F6"/>
+            <Setter Property="Background" Value="#FF1D202B"/>
+            <Setter Property="BorderBrush" Value="#18FFFFFF"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
@@ -98,17 +98,18 @@
                                 Background="{TemplateBinding Background}"
                                 BorderBrush="{TemplateBinding BorderBrush}"
                                 BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="10"
+                                CornerRadius="9"
                                 Padding="{TemplateBinding Padding}">
                             <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                               VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.88"/>
+                                <Setter TargetName="ButtonSurface" Property="BorderBrush" Value="#34FFFFFF"/>
+                                <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.92"/>
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.68"/>
+                                <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.74"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.38"/>
@@ -263,22 +264,19 @@
                     <Border x:Name="FallbackBaseLayer" Background="#FF000000"/>
 
                     <Grid x:Name="LiquidGlassFilterLayer" ClipToBounds="True" Visibility="Collapsed">
-                        <Rectangle x:Name="BackdropSurface" Margin="-28">
+                        <Rectangle x:Name="BackdropSurface" Margin="0">
                             <Rectangle.Fill>
                                 <ImageBrush x:Name="BackdropBrush" Stretch="Fill" ViewboxUnits="RelativeToBoundingBox" Viewbox="0,0,1,1"/>
                             </Rectangle.Fill>
-                            <Rectangle.Effect>
-                                <BlurEffect x:Name="BackdropBlurEffect" Radius="13.06" KernelType="Gaussian" RenderingBias="Performance"/>
-                            </Rectangle.Effect>
                         </Rectangle>
                     </Grid>
 
                     <Border x:Name="GlassTintScrim" Opacity="0">
                         <Border.Background>
                             <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                                <GradientStop Color="#14FFFFFF" Offset="0"/>
-                                <GradientStop Color="#00000000" Offset="0.22"/>
-                                <GradientStop Color="#1C000000" Offset="1"/>
+                                <GradientStop Color="#0AFFFFFF" Offset="0"/>
+                                <GradientStop Color="#14080A10" Offset="0.28"/>
+                                <GradientStop Color="#38080A10" Offset="1"/>
                             </LinearGradientBrush>
                         </Border.Background>
                     </Border>
@@ -370,20 +368,20 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
 
-                        <!-- Left Info Cluster: Clock + Subtle Weather Pill + NetSpeed -->
+                        <!-- Minimalist Left Cluster: Clock + Clean Weather Pill -->
                         <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                             <TextBlock x:Name="TimeText" Text="--:--" Foreground="#FFFFFF" FontFamily="Bahnschrift" FontSize="15.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                            <Button x:Name="WeatherBtn" Background="#16FFFFFF" BorderThickness="0" Padding="7,2.5" Margin="9,0,0,0" Cursor="Hand" ToolTip="查看天气预报">
+                            <Button x:Name="WeatherBtn" Background="#14FFFFFF" BorderThickness="0" Padding="8,2.5" Margin="10,0,0,0" Cursor="Hand" ToolTip="查看天气预报">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <TextBlock Text="&#xE706;" FontFamily="Segoe MDL2 Assets" FontSize="10.5" Foreground="#FFFBBF24" VerticalAlignment="Center" Margin="0,0,4,0"/>
                                     <TextBlock x:Name="WeatherText" Text="18°" Foreground="#F3F4F6" FontFamily="Bahnschrift" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
                                 </StackPanel>
                             </Button>
-                            <TextBlock x:Name="NetSpeedText" Text="0K↓" Foreground="#7CE2E8F0" FontFamily="Bahnschrift" FontSize="11" Margin="8,1,0,0" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="NetSpeedText" Text="" Visibility="Collapsed"/>
                         </StackPanel>
 
-                        <!-- Center Active App Icons -->
-                        <StackPanel x:Name="WindowIconsHost" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <!-- Hidden legacy icon host for minimalist breathing room -->
+                        <StackPanel x:Name="WindowIconsHost" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
 
                         <!-- Streamlined Right 4-Button Cluster (Music, Drop Shelf, Messages, Control Center) -->
                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
@@ -433,7 +431,7 @@
                             <!-- Quick Question Input + Subtle Placeholder -->
                             <Grid Grid.Column="1" VerticalAlignment="Center">
                                 <TextBlock x:Name="L2AiPlaceholder"
-                                           Text="问 AI 点什么…  (Alt+Space)"
+                                           Text="问 AI 或下达电脑指令…  (Alt+Space)"
                                            Foreground="#FF7B8394"
                                            FontSize="12"
                                            VerticalAlignment="Center"
@@ -628,6 +626,41 @@
                     </Grid>
                 </Grid>
 
+                <!-- AI L3 Desktop Automation Live Activity Capsule (356x54: compact top pill while AI operates PC) -->
+                <Grid x:Name="AiAgentCapsuleHost"
+                      Width="356" Height="54"
+                      HorizontalAlignment="Center" VerticalAlignment="Top"
+                      Background="Transparent"
+                      Opacity="0"
+                      Visibility="Collapsed">
+                    <Grid Margin="12,0,12,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+
+                        <Border Width="32" Height="32" CornerRadius="10" Background="#28A78BFA" VerticalAlignment="Center">
+                            <TextBlock Text="&#xE734;" FontFamily="Segoe MDL2 Assets" FontSize="14.5" Foreground="#FFC4B5FD" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+
+                        <StackPanel Grid.Column="1" Margin="10,0,10,0" VerticalAlignment="Center">
+                            <TextBlock x:Name="AiAgentTitleText" Text="AI 正在操作电脑" Foreground="#FFFFFFFF" FontSize="12.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                            <TextBlock x:Name="AiAgentStepText" Text="按 Esc 随时急停" Foreground="#FF9CA3AF" FontSize="11" Margin="0,1.5,0,0" TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+
+                        <Button x:Name="AiAgentStopBtn"
+                                Grid.Column="2"
+                                Background="#FFEF4444"
+                                BorderThickness="0"
+                                Padding="10,5"
+                                VerticalAlignment="Center"
+                                ToolTip="立即急停 (Esc)">
+                            <TextBlock Text="停止" Foreground="#FFFFFFFF" FontSize="11" FontWeight="SemiBold"/>
+                        </Button>
+                    </Grid>
+                </Grid>
+
                 <!-- Compact OSD Pill -->
                 <Border x:Name="OsdBanner"
                         Height="28"
@@ -675,10 +708,13 @@
                             <TextBlock x:Name="PanelInlineToastText" Text="" Foreground="#FFFFFF" FontSize="12" TextWrapping="Wrap"/>
                         </Border>
 
-                        <!-- Scrollable Bento Content -->
+                        <!-- Scrollable Bento Content (for Media / Shelf / Desktop / Settings) -->
                         <ScrollViewer x:Name="PanelScroll" Grid.Row="2" PanningMode="VerticalOnly" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                             <StackPanel x:Name="PanelContent" Margin="0,0,4,4"/>
                         </ScrollViewer>
+
+                        <!-- Fixed-Bottom Full-Height Host (for AI Continuous Chat: sticky header + scrollable history + sticky composer) -->
+                        <Grid x:Name="FullHeightPanelHost" Grid.Row="2" Visibility="Collapsed"/>
                     </Grid>
                 </Grid>
 

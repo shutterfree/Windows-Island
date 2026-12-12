@@ -35,6 +35,7 @@ public sealed class HardwareAlertService : IDisposable
     private const int WM_KEYDOWN = 0x0100;
     private const int WM_SYSKEYDOWN = 0x0104;
     private const int VK_CAPITAL = 0x14;
+    private const int VK_ESCAPE = 0x1B;
 
     private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -59,10 +60,27 @@ public sealed class HardwareAlertService : IDisposable
     private DateTime _lastAudioAlertUtc = DateTime.MinValue;
     private string _lastAudioDeviceName = "";
     private bool _enabled = true;
+    private bool _escapeMonitorActive;
     private bool _started;
     private bool _disposed;
 
     public event Action<HardwareAlertEvent>? AlertRaised;
+    public event Action? GlobalEscapePressed;
+
+    public bool EscapeMonitorActive
+    {
+        get => _escapeMonitorActive;
+        set
+        {
+            if (_escapeMonitorActive == value) return;
+            _escapeMonitorActive = value;
+            if (_started)
+            {
+                if (_enabled || _escapeMonitorActive) InstallKeyboardHook();
+                else RemoveKeyboardHook();
+            }
+        }
+    }
 
     public bool Enabled
     {
@@ -73,7 +91,7 @@ public sealed class HardwareAlertService : IDisposable
             _enabled = value;
             if (_started)
             {
-                if (_enabled) InstallKeyboardHook();
+                if (_enabled || _escapeMonitorActive) InstallKeyboardHook();
                 else RemoveKeyboardHook();
             }
         }
@@ -179,10 +197,14 @@ public sealed class HardwareAlertService : IDisposable
 
     private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && _enabled && (wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN))
+        if (nCode >= 0 && (wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN))
         {
             int vkCode = Marshal.ReadInt32(lParam);
-            if (vkCode == VK_CAPITAL)
+            if (vkCode == VK_ESCAPE && _escapeMonitorActive)
+            {
+                GlobalEscapePressed?.Invoke();
+            }
+            else if (vkCode == VK_CAPITAL && _enabled)
             {
                 // Before the key finishes processing, low bit of GetKeyState reflects the state PRIOR to toggle;
                 // so the new state after this keydown is inverted.

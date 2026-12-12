@@ -41,7 +41,7 @@ public partial class MainWindow : Window
 {
     private const double HostOuterPadX = 28;
     private const double HostOuterPadTop = 8;
-    private const double BackdropBlurMargin = 28;
+    private const double BackdropBlurMargin = 0;
     private const double L1IdleWidth = 142;
     private const double L1IdleHeight = 30;
     private const double L1MusicWidth = 296;
@@ -52,6 +52,8 @@ public partial class MainWindow : Window
     private const double HardwareAlertHeight = 46;
     private const double DropZoneWidth = 340;
     private const double DropZoneHeight = 76;
+    private const double AiAgentWidth = 356;
+    private const double AiAgentHeight = 54;
     private const double L2Width = 420;
     private const double L2CompactHeight = 94;
     private const double L2MediaHeight = 128;
@@ -85,7 +87,7 @@ public partial class MainWindow : Window
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X; public int Y; }
 
-    private enum IslandState { L1, Notification, HardwareAlert, DropZone, L2, L3 }
+    private enum IslandState { L1, Notification, HardwareAlert, DropZone, AiAgent, L2, L3 }
 
     // Core modular services
     private readonly ConfigService _config = new();
@@ -94,6 +96,9 @@ public partial class MainWindow : Window
     private readonly FileShelfService _fileShelf;
     private readonly HardwareAlertService _hwAlerts = new();
     private readonly AiAssistantService _ai = new();
+    private readonly McpClientService _mcp = new();
+    private readonly DesktopAutomationService _desktopAuto;
+    private readonly IslandMcpServerService _mcpServer;
     private readonly MediaCoordinator _media = new();
     private readonly MessageIslandService _messages = new();
     private readonly BackdropCaptureService _backdropCapture = new();
@@ -106,6 +111,7 @@ public partial class MainWindow : Window
     private ImageBrush? _pillDisplacementMap;
     private ImageBrush? _panelDisplacementMap;
     private bool _usingPanelDisplacementMap;
+    private double _smoothedBackdropLuma = 0.25;
 
     // Timers (strictly demand-driven to keep idle CPU < 1%)
     private readonly DispatcherTimer _leaveL2Timer;
@@ -221,6 +227,8 @@ public partial class MainWindow : Window
 
         _sysMonitor = new SystemMonitorService(_iconCache);
         _fileShelf = new FileShelfService(_iconCache);
+        _desktopAuto = new DesktopAutomationService(this, _sysMonitor, _media);
+        _mcpServer = new IslandMcpServerService(HandleIncomingMcpToolAsync);
         _mediaState = _media.CurrentSnapshot;
         _isStartupEnabled = _config.CheckStartup();
 
@@ -280,7 +288,7 @@ public partial class MainWindow : Window
         Loaded += OnWindowLoaded;
         Deactivated += (_, _) =>
         {
-            if (_state == IslandState.L3 && !_isPointerOver)
+            if (_state == IslandState.L3 && !_isPointerOver && !_aiIsStreaming && _pendingApprovalTcs == null)
                 ClosePanel();
             else if (_state == IslandState.L2 && !_isPointerOver && !L2AiInput.IsKeyboardFocused)
                 TransitionToL1();
@@ -289,7 +297,12 @@ public partial class MainWindow : Window
         {
             if (e.Key == Key.Escape)
             {
-                if (_state == IslandState.L3)
+                if (_aiIsStreaming || _pendingApprovalTcs != null || _state == IslandState.AiAgent)
+                {
+                    CancelActiveAiRun();
+                    e.Handled = true;
+                }
+                else if (_state == IslandState.L3)
                 {
                     ClosePanel();
                     e.Handled = true;
@@ -335,14 +348,11 @@ public partial class MainWindow : Window
         if (isLiquidOrCrystal)
         {
             LiquidGlassFilterLayer.Visibility = Visibility.Visible;
-            BackdropBlurEffect.Radius = Math.Clamp(cfg.BlurSigma * 2.0, 2.0, 24.0);
             if (_glassEffect != null && cfg.EnableGlassRefraction)
             {
                 _glassEffect.DisplacementScale = cfg.DisplacementScale;
-                _glassEffect.BrightnessBoost = isCrystal ? 1.18 : cfg.BrightnessBoost;
-                _glassEffect.SaturationBoost = isCrystal ? 1.32 : 1.28;
+                _glassEffect.SaturationBoost = isCrystal ? 1.28 : 1.24;
                 _glassEffect.ChromaticStrength = 0.14;
-                _glassEffect.TintColor = GetActiveGlassTint(_usingPanelDisplacementMap, isCrystal);
                 _glassEffect.RefractionWeight = 1.0;
                 LiquidGlassFilterLayer.Effect = _glassEffect;
             }
@@ -351,8 +361,8 @@ public partial class MainWindow : Window
                 LiquidGlassFilterLayer.Effect = null;
             }
 
-            FallbackBaseLayer.Background = Freeze(new SolidColorBrush(Color.FromArgb(180, 12, 14, 20)));
-            GlassTintScrim.Opacity = isCrystal ? 0.65 : 1.0;
+            FallbackBaseLayer.Background = Freeze(new SolidColorBrush(Color.FromArgb(205, 10, 12, 18)));
+            ApplyAdaptiveGlassReadability(_smoothedBackdropLuma, immediate: true);
             InnerShadowBorder.Opacity = 1.0;
             SpecularRimBorder.BorderBrush = LiquidGlassRimBrush;
             RimOverlayLayer.Opacity = 1.0;
@@ -379,12 +389,50 @@ public partial class MainWindow : Window
         }
     }
 
-    private static Color GetActiveGlassTint(bool expandedMenu, bool isCrystal)
+    private static Color GetActiveGlassTint(bool expandedMenu, bool isCrystal, double luma)
     {
+        // Adaptive readability: stays crystal-clear on dark wallpapers (luma <= 0.22),
+        // smoothly deepens into smoked obsidian glass over pure-white webpages/apps (luma >= 0.90)
+        // so white text & secondary labels ALWAYS remain crisp (>= 7:1 contrast).
+        double brightFactor = Math.Clamp((luma - 0.22) / 0.68, 0.0, 1.0);
+        double baseAlpha, whiteAlpha;
         if (isCrystal)
-            return expandedMenu ? Color.FromArgb(120, 14, 18, 28) : Color.FromArgb(72, 16, 20, 32);
-        // Smoked Obsidian Liquid Glass: vivid blurred refracted color + high text contrast on ANY wallpaper
-        return expandedMenu ? Color.FromArgb(158, 12, 14, 22) : Color.FromArgb(128, 12, 14, 22);
+        {
+            baseAlpha = expandedMenu ? 112.0 : 68.0;
+            whiteAlpha = expandedMenu ? 194.0 : 176.0;
+        }
+        else
+        {
+            baseAlpha = expandedMenu ? 148.0 : 112.0;
+            whiteAlpha = expandedMenu ? 208.0 : 196.0;
+        }
+
+        byte alpha = (byte)Math.Clamp((int)Math.Round(baseAlpha + (whiteAlpha - baseAlpha) * brightFactor), 64, 218);
+        return Color.FromArgb(alpha, 10, 13, 21);
+    }
+
+    private void ApplyAdaptiveGlassReadability(double measuredLuma, bool immediate)
+    {
+        _smoothedBackdropLuma = immediate
+            ? Math.Clamp(measuredLuma, 0.0, 1.0)
+            : Math.Clamp(_smoothedBackdropLuma * 0.55 + measuredLuma * 0.45, 0.0, 1.0);
+
+        var cfg = _config.Current;
+        if (cfg.ThemeMode == GlassThemeMode.PureBlack) return;
+
+        bool isCrystal = cfg.ThemeMode == GlassThemeMode.CrystalGlass;
+        double brightFactor = Math.Clamp((_smoothedBackdropLuma - 0.22) / 0.68, 0.0, 1.0);
+
+        if (_glassEffect != null)
+        {
+            _glassEffect.TintColor = GetActiveGlassTint(_usingPanelDisplacementMap, isCrystal, _smoothedBackdropLuma);
+            double darkBoost = isCrystal ? 1.16 : cfg.BrightnessBoost;
+            double brightBoost = 0.88; // Prevent white background blowout
+            _glassEffect.BrightnessBoost = darkBoost + (brightBoost - darkBoost) * brightFactor;
+        }
+
+        double baseScrim = isCrystal ? 0.45 : 0.72;
+        GlassTintScrim.Opacity = Math.Clamp(baseScrim + (1.0 - baseScrim) * brightFactor, 0.4, 1.0);
     }
 
     private void SwitchGlassFilterLayer(bool expandedMenu)
@@ -397,7 +445,7 @@ public partial class MainWindow : Window
         _glassEffect.DisplacementScale = expandedMenu
             ? _config.Current.DisplacementScale * 0.92
             : _config.Current.DisplacementScale;
-        _glassEffect.TintColor = GetActiveGlassTint(expandedMenu, _config.Current.ThemeMode == GlassThemeMode.CrystalGlass);
+        ApplyAdaptiveGlassReadability(_smoothedBackdropLuma, immediate: true);
     }
 
     private async void OnWindowLoaded(object sender, RoutedEventArgs e)
@@ -414,6 +462,7 @@ public partial class MainWindow : Window
         _sysMonitor.StartAudioMonitoring();
 
         _hwAlerts.AlertRaised += OnHardwareAlertRaised;
+        _hwAlerts.GlobalEscapePressed += () => Dispatcher.BeginInvoke(CancelActiveAiRun);
         _hwAlerts.Start(_config.Current.HardwareAlertsEnabled, _sysMonitor);
 
         _fileShelf.Changed += OnFileShelfChanged;
@@ -428,6 +477,8 @@ public partial class MainWindow : Window
         _clockTimer.Start();
         _systemTickTimer.Start();
         _mediaRecoveryTimer.Start();
+        if (_config.Current.EnableMcpServer)
+            _mcpServer.Start();
 
         await Task.WhenAll(
             _media.InitializeAsync(),
@@ -479,6 +530,8 @@ public partial class MainWindow : Window
         StopAudioVisualizer();
         StopL1WaveAnimation();
         _hwAlerts.Dispose();
+        _mcp.Dispose();
+        _mcpServer.Dispose();
         _spring.Dispose();
         _media.Dispose();
         _messages.Dispose();
@@ -554,6 +607,7 @@ public partial class MainWindow : Window
 
         MessageCardHost.MouseLeftButtonDown += (_, e) => { e.Handled = true; FocusActiveMessageAndDismiss(); };
         MessageCardHost.MouseRightButtonDown += (_, e) => { e.Handled = true; DismissActiveMessage(); };
+        AiAgentStopBtn.Click += (_, _) => CancelActiveAiRun();
 
         // L2 AI Quick Ask Bar events
         L2AiInput.TextChanged += (_, _) =>
@@ -805,30 +859,61 @@ public partial class MainWindow : Window
 
     private void RefreshBackdropIfNeeded()
     {
-        if (_isFullScreenHidden || Visibility != Visibility.Visible) return;
+        if (_isFullScreenHidden || _isAutoHidden || Visibility != Visibility.Visible) return;
         if (_config.Current.ThemeMode == GlassThemeMode.PureBlack) return;
+        if (_spring.IsAnimating) return; // Keep spring animation locked at 60fps; Viewbox updates smoothly
         RefreshBackdropNow();
     }
 
     private void RefreshBackdropNow()
     {
         if (!_backdropCapture.IsExclusionSupported || _isFullScreenHidden || !IsLoaded) return;
-        if (_backdropCapture.CaptureWindowBackdrop(this, Left, Top, Width, Height) && _backdropCapture.Bitmap != null)
-        {
-            if (!ReferenceEquals(BackdropBrush.ImageSource, _backdropCapture.Bitmap))
-                BackdropBrush.ImageSource = _backdropCapture.Bitmap;
-            UpdateBackdropViewbox(_spring.Width.Value, _spring.Height.Value);
-        }
+        if (_config.Current.ThemeMode == GlassThemeMode.PureBlack) return;
+        _ = RefreshBackdropAsync();
     }
 
-    private void UpdateBackdropViewbox(double pillW, double pillH)
+    private async Task RefreshBackdropAsync()
     {
-        if (Width <= 0 || Height <= 0) return;
+        try
+        {
+            var source = PresentationSource.FromVisual(this);
+            double scaleX = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
+            double scaleY = source?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
+
+            int physX = (int)Math.Round(Left * scaleX);
+            int physY = (int)Math.Round(Top * scaleY);
+            int physW = Math.Max(16, (int)Math.Round(Width * scaleX));
+            int physH = Math.Max(16, (int)Math.Round(Height * scaleY));
+
+            // 0.5x logical resolution (~258x238): 4-9x faster BitBlt + blur, visually identical at sigma ~ 6.53
+            int targetW = Math.Clamp((int)Math.Round(Width * 0.5), 64, 320);
+            int targetH = Math.Clamp((int)Math.Round(Height * 0.5), 64, 320);
+            double blurSigma = Math.Clamp(_config.Current.BlurSigma, 1.5, 12.0);
+            Rect activeViewbox = ComputeBackdropViewboxRect(_spring.Width.Value, _spring.Height.Value);
+
+            var frame = await _backdropCapture.CaptureBackdropOffThreadAsync(
+                physX, physY, physW, physH, targetW, targetH, blurSigma, activeViewbox);
+
+            if (frame == null || _config.Current.ThemeMode == GlassThemeMode.PureBlack) return;
+
+            var bmp = _backdropCapture.CommitFrameOnUiThread(frame);
+            if (bmp == null) return;
+
+            if (!ReferenceEquals(BackdropBrush.ImageSource, bmp))
+                BackdropBrush.ImageSource = bmp;
+            UpdateBackdropViewbox(_spring.Width.Value, _spring.Height.Value);
+            ApplyAdaptiveGlassReadability(frame.Luminance, immediate: false);
+        }
+        catch { }
+    }
+
+    private Rect ComputeBackdropViewboxRect(double pillW, double pillH)
+    {
+        if (Width <= 0 || Height <= 0) return new Rect(0, 0, 1, 1);
         double innerAreaW = Width - HostOuterPadX * 2;
         double pillLeftInHost = HostOuterPadX + (innerAreaW - pillW) * 0.5;
         double pillTopInHost = HostOuterPadTop;
 
-        // Account for BackdropSurface's -28px oversized margin so blurred edge pixels stay aligned 1:1 with desktop
         double paddedLeft = pillLeftInHost - BackdropBlurMargin;
         double paddedTop = pillTopInHost - BackdropBlurMargin;
         double paddedW = pillW + BackdropBlurMargin * 2;
@@ -838,7 +923,12 @@ public partial class MainWindow : Window
         double vy = Math.Clamp(paddedTop / Height, 0.0, 0.99);
         double vw = Math.Clamp(paddedW / Width, 0.01, 1.0 - vx);
         double vh = Math.Clamp(paddedH / Height, 0.01, 1.0 - vy);
-        BackdropBrush.Viewbox = new Rect(vx, vy, vw, vh);
+        return new Rect(vx, vy, vw, vh);
+    }
+
+    private void UpdateBackdropViewbox(double pillW, double pillH)
+    {
+        BackdropBrush.Viewbox = ComputeBackdropViewboxRect(pillW, pillH);
     }
 
     // Core per-frame spring update: ZERO panel/content re-layout, ZERO DropShadowEffect rasterization!
@@ -901,6 +991,12 @@ public partial class MainWindow : Window
             ? Visibility.Visible
             : Visibility.Collapsed;
 
+        AiAgentCapsuleHost.Opacity = msgOp;
+        AiAgentCapsuleHost.Visibility = msgOp > 0.02 && _state == IslandState.AiAgent
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        AiAgentCapsuleHost.IsHitTestVisible = _state == IslandState.AiAgent && msgOp > 0.5;
+
         bool showL1Music = _state == IslandState.L1 && _mediaState.IsPlaying && _activeMessage == null && _activeHwAlert == null && !_isOsdVisible && statusOp < 0.25 && msgOp < 0.15;
         L1MusicStrip.Visibility = showL1Music ? Visibility.Visible : Visibility.Collapsed;
         L1MusicStrip.Opacity = showL1Music ? (1.0 - Math.Max(statusOp, msgOp) * 3.5) : 0;
@@ -940,6 +1036,12 @@ public partial class MainWindow : Window
         if (_state == IslandState.DropZone)
         {
             _spring.SetTargets(DropZoneWidth, DropZoneHeight, 26, statusOpacity: 0, panelOpacity: 0, messageOpacity: 1, snappy: true);
+            return;
+        }
+
+        if (_state == IslandState.AiAgent)
+        {
+            _spring.SetTargets(AiAgentWidth, AiAgentHeight, AiAgentHeight * 0.5, statusOpacity: 0, panelOpacity: 0, messageOpacity: 1, snappy: true);
             return;
         }
 
@@ -1064,7 +1166,7 @@ public partial class MainWindow : Window
         Dispatcher.BeginInvoke(() => ShowHardwareMicroAlert(alert));
     }
 
-    private void ShowHardwareMicroAlert(HardwareAlertEvent alert)
+    private void ShowHardwareMicroAlert(HardwareAlertEvent alert, double? customDurationSec = null)
     {
         if (_state == IslandState.L3)
         {
@@ -1089,8 +1191,154 @@ public partial class MainWindow : Window
         _state = IslandState.HardwareAlert;
         ComputeAndAnimateState(snappy: true);
 
+        _hwAlertDismissTimer.Interval = TimeSpan.FromSeconds(customDurationSec.HasValue ? Math.Clamp(customDurationSec.Value, 1.5, 10.0) : 2.1);
         _hwAlertDismissTimer.Stop();
         _hwAlertDismissTimer.Start();
+    }
+
+    private async Task<(string Text, bool IsError)> HandleIncomingMcpToolAsync(string toolName, System.Text.Json.JsonElement args)
+    {
+        switch (toolName)
+        {
+            case "island_notify":
+            {
+                string title = args.TryGetProperty("title", out var t) ? (t.GetString() ?? "AI 通知") : "AI 通知";
+                string subtitle = args.TryGetProperty("subtitle", out var s) ? (s.GetString() ?? "来自外部 AI 助手") : "来自外部 AI 助手";
+                string accentStr = args.TryGetProperty("accent", out var a) ? (a.GetString() ?? "blue").ToLowerInvariant() : "blue";
+                double dur = args.TryGetProperty("duration_sec", out var d) && d.TryGetDouble(out double dv) ? Math.Clamp(dv, 2.0, 10.0) : 3.8;
+
+                Color color = accentStr switch
+                {
+                    "green" => Color.FromRgb(48, 209, 88),
+                    "amber" => Color.FromRgb(255, 159, 10),
+                    "red" => Color.FromRgb(255, 69, 58),
+                    "purple" => Color.FromRgb(167, 139, 250),
+                    _ => Color.FromRgb(10, 132, 255)
+                };
+                string glyph = accentStr switch
+                {
+                    "green" => "\uE73E",
+                    "amber" => "\uE7BA",
+                    "red" => "\uE783",
+                    "purple" => "\uE734",
+                    _ => "\uEA8F"
+                };
+
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    ShowHardwareMicroAlert(new HardwareAlertEvent(HardwareAlertKind.PowerPluggedIn, glyph, title, subtitle, color), customDurationSec: dur);
+                });
+                return ($"已在灵动岛顶部弹出通知：{title} ({subtitle})", false);
+            }
+
+            case "island_live_activity":
+            {
+                bool active = args.TryGetProperty("active", out var act) && act.ValueKind == System.Text.Json.JsonValueKind.True;
+                string title = args.TryGetProperty("title", out var t) ? (t.GetString() ?? "AI 任务进行中") : "AI 任务进行中";
+                string status = args.TryGetProperty("status", out var s) ? (s.GetString() ?? "正在处理…") : "正在处理…";
+
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (active)
+                    {
+                        AiAgentTitleText.Text = title;
+                        AiAgentStepText.Text = status;
+                        _state = IslandState.AiAgent;
+                        UpdateAutoHideVisibility();
+                        ComputeAndAnimateState(snappy: true);
+                    }
+                    else if (_state == IslandState.AiAgent)
+                    {
+                        _state = IslandState.L1;
+                        ComputeAndAnimateState();
+                        UpdateAutoHideVisibility();
+                    }
+                });
+                return (active ? $"已更新灵动岛实时活动胶囊：{title} · {status}" : "已关闭灵动岛实时活动胶囊", false);
+            }
+
+            case "island_open_panel":
+            {
+                string panel = args.TryGetProperty("panel", out var p) ? (p.GetString() ?? "AI") : "AI";
+                await Dispatcher.InvokeAsync(() => { OpenPanel(panel); Activate(); });
+                return ($"已打开灵动岛面板：{panel}", false);
+            }
+
+            case "island_media_control":
+            {
+                string action = (args.TryGetProperty("action", out var a) ? a.GetString() : "status")?.ToLowerInvariant() ?? "status";
+                if (action == "play_pause") await _media.TogglePlayPauseAsync();
+                else if (action == "next") await _media.NextTrackAsync();
+                else if (action == "previous") await _media.PreviousTrackAsync();
+
+                var snap = _media.CurrentSnapshot;
+                string info = snap.HasTrack
+                    ? $"歌曲：{snap.Title} - {snap.Artist} ({snap.SourceLabel}) | 状态：{(snap.IsPlaying ? "播放中" : "已暂停")}"
+                    : "当前未在播放音乐";
+                return ($"执行 {action} 完成。{info}", false);
+            }
+
+            case "island_stage_files":
+            {
+                var paths = new List<string>();
+                if (args.TryGetProperty("paths", out var arr) && arr.ValueKind == System.Text.Json.JsonValueKind.Array)
+                {
+                    foreach (var el in arr.EnumerateArray())
+                    {
+                        string? p = el.GetString();
+                        if (!string.IsNullOrWhiteSpace(p)) paths.Add(p);
+                    }
+                }
+                int added = _fileShelf.AddFiles(paths);
+                if (added > 0)
+                {
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        ShowHardwareMicroAlert(new HardwareAlertEvent(
+                            HardwareAlertKind.PowerPluggedIn,
+                            "\uE8F1",
+                            $"AI 已暂存 {added} 个文件",
+                            $"暂存架共 {_fileShelf.Count} 项 · 悬停打开即可拖出",
+                            Color.FromRgb(10, 132, 255)), customDurationSec: 3.5);
+                    });
+                }
+                return ($"已成功暂存 {added} 个文件（当前暂存架共 {_fileShelf.Count} 项）。", added == 0 && paths.Count > 0);
+            }
+
+            case "island_get_status":
+            {
+                var snap = _media.CurrentSnapshot;
+                var summary = new
+                {
+                    theme = _config.Current.ThemeMode.ToString(),
+                    autoHide = _config.Current.AutoHideEnabled,
+                    volume = Math.Round(_sysMonitor.GetCurrentVolume()),
+                    stagedFiles = _fileShelf.Count,
+                    musicPlaying = snap.IsPlaying,
+                    musicTitle = snap.HasTrack ? $"{snap.Title} - {snap.Artist}" : "",
+                    mcpEndpoint = _mcpServer.EndpointUrl
+                };
+                return (System.Text.Json.JsonSerializer.Serialize(summary), false);
+            }
+
+            case "island_set_theme":
+            {
+                string themeStr = args.TryGetProperty("theme", out var th) ? (th.GetString() ?? "PureBlack") : "PureBlack";
+                if (!Enum.TryParse<GlassThemeMode>(themeStr, true, out var mode))
+                    return ($"不支持的主题：{themeStr}（可选 PureBlack / LiquidGlass / CrystalGlass）", true);
+
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    _config.Current.ThemeMode = mode;
+                    _config.Save();
+                    ApplyGlassThemeSettings();
+                });
+                return ($"已切换灵动岛外观为：{mode}", false);
+            }
+
+            default:
+                return ($"未知工具：{toolName}", true);
+        }
     }
 
     private void DismissHardwareAlert()

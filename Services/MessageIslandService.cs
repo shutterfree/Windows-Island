@@ -84,9 +84,11 @@ public sealed class MessageIslandService : IDisposable
     private readonly ConcurrentDictionary<IslandMessageSource, int> _lastUnreadCounts = new();
     private readonly ConcurrentDictionary<IslandMessageSource, DateTime> _lastAudibleUtc = new();
     private readonly ConcurrentDictionary<IslandMessageSource, DateTime> _lastSilentSinceUtc = new();
+    private readonly ConcurrentDictionary<IslandMessageSource, Dictionary<string, (int Count, string Raw)>> _uiaUnreadBaseline = new();
     private readonly HashSet<uint> _seenNotificationIds = new();
     private readonly List<IslandMessage> _recentMessages = new();
     private readonly object _historyLock = new();
+    private int _pollTickCounter;
 
     private WinEventDelegate? _winEventProc;
     private IntPtr _showHook;
@@ -181,6 +183,16 @@ public sealed class MessageIslandService : IDisposable
             }
         }
         catch { }
+
+        // Seed UIA unread baselines once on background thread so future diffs never falsely report old pinned unread chats
+        if (_assistEnabled)
+        {
+            _ = Task.Run(() =>
+            {
+                RefreshUiaUnreadBaseline(IslandMessageSource.WeChat);
+                RefreshUiaUnreadBaseline(IslandMessageSource.QQ);
+            });
+        }
 
         // Start lightweight 1.2s background diff poller (essential for unpackaged Win32/WPF EXEs where
         // NotificationChanged rarely fires, and also checks tray-minimized WeChat/QQ chime bursts).
@@ -288,56 +300,67 @@ public sealed class MessageIslandService : IDisposable
         try
         {
             // Channel 1 diff poll: reliably catches all Windows Toasts on unpackaged EXEs
-            try
-            {
-                var listener = UserNotificationListener.Current;
-                if (listener.GetAccessStatus() == UserNotificationListenerAccessStatus.Allowed)
-                {
-                    var notifications = await listener.GetNotificationsAsync(NotificationKinds.Toast);
-                    EmitBadgeIfChanged(notifications.Count);
-
-                    if (!_initialSeedDone)
-                    {
-                        lock (_historyLock)
-                        {
-                            foreach (var n in notifications) _seenNotificationIds.Add(n.Id);
-                        }
-                        _initialSeedDone = true;
-                    }
-                    else if (_interruptEnabled)
-                    {
-                        var fresh = new List<UserNotification>();
-                        lock (_historyLock)
-                        {
-                            if (_seenNotificationIds.Count > 512) _seenNotificationIds.Clear();
-                            foreach (var n in notifications)
-                            {
-                                if (_seenNotificationIds.Add(n.Id) && (DateTimeOffset.Now - n.CreationTime).TotalSeconds <= 15)
-                                    fresh.Add(n);
-                            }
-                        }
-
-                        foreach (var n in fresh.OrderBy(x => x.CreationTime))
-                        {
-                            var msg = await ParseUserNotificationAsync(n);
-                            if (msg == null) continue;
-                            if (msg.Source is IslandMessageSource.WeChat or IslandMessageSource.QQ)
-                                _lastPrimaryToastUtc[msg.Source] = DateTime.UtcNow;
-                            RecordAndEmit(msg);
-                        }
-                    }
-                }
-            }
-            catch { }
+            await PollWindowsToastsOnceAsync();
 
             // Channel 3: Tray-minimized WeChat 4.0 / QQ notification chime detector
             if (_assistEnabled && _interruptEnabled)
                 CheckTrayChatAudioChime();
+
+            // Silently keep UIA unread baseline fresh every ~6s (when no assist popup is mid-flight)
+            if (_assistEnabled && (++_pollTickCounter % 5 == 0))
+            {
+                RefreshUiaUnreadBaseline(IslandMessageSource.WeChat);
+                RefreshUiaUnreadBaseline(IslandMessageSource.QQ);
+            }
         }
         finally
         {
             Interlocked.Exchange(ref _polling, 0);
         }
+    }
+
+    private async Task PollWindowsToastsOnceAsync()
+    {
+        try
+        {
+            var listener = UserNotificationListener.Current;
+            if (listener.GetAccessStatus() != UserNotificationListenerAccessStatus.Allowed) return;
+
+            var notifications = await listener.GetNotificationsAsync(NotificationKinds.Toast);
+            EmitBadgeIfChanged(notifications.Count);
+
+            if (!_initialSeedDone)
+            {
+                lock (_historyLock)
+                {
+                    foreach (var n in notifications) _seenNotificationIds.Add(n.Id);
+                }
+                _initialSeedDone = true;
+            }
+            else if (_interruptEnabled)
+            {
+                var fresh = new List<UserNotification>();
+                lock (_historyLock)
+                {
+                    if (_seenNotificationIds.Count > 512) _seenNotificationIds.Clear();
+                    foreach (var n in notifications)
+                    {
+                        if (_seenNotificationIds.Add(n.Id) && (DateTimeOffset.Now - n.CreationTime).TotalSeconds <= 15)
+                            fresh.Add(n);
+                    }
+                }
+
+                foreach (var n in fresh.OrderBy(x => x.CreationTime))
+                {
+                    var msg = await ParseUserNotificationAsync(n);
+                    if (msg == null) continue;
+                    if (msg.Source is IslandMessageSource.WeChat or IslandMessageSource.QQ)
+                        _lastPrimaryToastUtc[msg.Source] = DateTime.UtcNow;
+                    RecordAndEmit(msg);
+                }
+            }
+        }
+        catch { }
     }
 
     private void CheckTrayChatAudioChime()
@@ -497,7 +520,7 @@ public sealed class MessageIslandService : IDisposable
                 return null;
 
             var source = ClassifyApp(appName, aumid);
-            string sender = string.IsNullOrWhiteSpace(title) ? appName : title;
+            string sender = ExtractChatSender(source, appName, title, body);
             string preview = string.IsNullOrWhiteSpace(body) ? title : body;
             preview = preview.Replace('\r', ' ').Replace('\n', ' ').Trim();
             if (preview.Length > 48) preview = preview[..48] + "…";
@@ -620,13 +643,12 @@ public sealed class MessageIslandService : IDisposable
             if (eventType == EVENT_OBJECT_SHOW)
             {
                 if (!IsWindowVisible(hwnd)) return;
+                // Strictly match real notification/toast popups (avoid WeChat 4.0 internal mmui tooltips & menus!)
                 bool isToastPopup =
                     className.Contains("Toast", StringComparison.OrdinalIgnoreCase) ||
                     className.Contains("Notify", StringComparison.OrdinalIgnoreCase) ||
-                    className.Contains("Tray", StringComparison.OrdinalIgnoreCase) ||
-                    className.Contains("Popup", StringComparison.OrdinalIgnoreCase) ||
-                    className.Contains("Tip", StringComparison.OrdinalIgnoreCase) ||
-                    (className.Contains("mmui::", StringComparison.OrdinalIgnoreCase) && !className.Contains("MainWindow", StringComparison.OrdinalIgnoreCase));
+                    className.Contains("NewMsg", StringComparison.OrdinalIgnoreCase) ||
+                    className.Contains("MsgTip", StringComparison.OrdinalIgnoreCase);
 
                 if (!isToastPopup) return;
                 EmitAssistMessage(source.Value, string.IsNullOrWhiteSpace(title) ? "收到一条新消息，点击查看" : title);
@@ -654,6 +676,58 @@ public sealed class MessageIslandService : IDisposable
         catch { }
     }
 
+    private static readonly Regex ToastBodySenderRegex = new(
+        @"^(?:\[\d+条\]\s*)?([^:：\r\n]{1,24})\s*[:：]",
+        RegexOptions.Compiled);
+
+    private static readonly Regex ToastSentMsgRegex = new(
+        @"^([^\s:：\r\n]{1,20})\s*发来",
+        RegexOptions.Compiled);
+
+    private static readonly Regex LeadingCountPrefixRegex = new(
+        @"^(?:\[\d+条\]|\(\d+\)|（\d+）)\s*",
+        RegexOptions.Compiled);
+
+    private static string ExtractChatSender(IslandMessageSource source, string appName, string title, string body)
+    {
+        string cleanTitle = LeadingCountPrefixRegex.Replace((title ?? "").Trim(), "").Trim();
+        if (source is not (IslandMessageSource.WeChat or IslandMessageSource.QQ))
+            return string.IsNullOrWhiteSpace(cleanTitle) ? appName : cleanTitle;
+
+        bool isGenericTitle = string.IsNullOrWhiteSpace(cleanTitle) ||
+                              cleanTitle.Equals("微信", StringComparison.OrdinalIgnoreCase) ||
+                              cleanTitle.Equals("WeChat", StringComparison.OrdinalIgnoreCase) ||
+                              cleanTitle.Equals("Weixin", StringComparison.OrdinalIgnoreCase) ||
+                              cleanTitle.Equals("QQ", StringComparison.OrdinalIgnoreCase) ||
+                              cleanTitle.Equals("TIM", StringComparison.OrdinalIgnoreCase) ||
+                              cleanTitle.Contains("新消息", StringComparison.Ordinal);
+
+        if (!isGenericTitle)
+            return cleanTitle.Length > 24 ? cleanTitle[..24] + "…" : cleanTitle;
+
+        // WeChat 4.0 / 3.9 sometimes puts generic "微信" in title and "张三: 你好" or "张三发来一条消息" in body
+        string cleanBody = (body ?? "").Trim();
+        if (!string.IsNullOrEmpty(cleanBody))
+        {
+            var m1 = ToastBodySenderRegex.Match(cleanBody);
+            if (m1.Success)
+            {
+                string cand = m1.Groups[1].Value.Trim();
+                if (cand.Length is > 0 and <= 24 && !IsIgnoredWeChatRow(cand))
+                    return cand;
+            }
+            var m2 = ToastSentMsgRegex.Match(cleanBody);
+            if (m2.Success)
+            {
+                string cand = m2.Groups[1].Value.Trim();
+                if (cand.Length is > 0 and <= 24 && !IsIgnoredWeChatRow(cand))
+                    return cand;
+            }
+        }
+
+        return source == IslandMessageSource.WeChat ? "微信" : "QQ";
+    }
+
     private void EmitAssistMessage(IslandMessageSource source, string preview)
     {
         var now = DateTime.UtcNow;
@@ -664,25 +738,95 @@ public sealed class MessageIslandService : IDisposable
         string appName = source == IslandMessageSource.WeChat ? "微信" : "QQ";
         string cleanPreview = preview.Length > 44 ? preview[..44] + "…" : preview;
 
-        // Try official non-invasive UI Automation on background thread to read unread sender name if window exists
-        _ = Task.Run(() =>
+        // Wait briefly (260ms) & poll Windows Toast first so official exact sender name ALWAYS wins over fallback!
+        _ = Task.Run(async () =>
         {
-            string? sender = TryReadUnreadSenderViaUia(source);
+            await Task.Delay(260);
+            await PollWindowsToastsOnceAsync();
+            if (IsSuppressedByRecentToast(source))
+                return;
+
+            // Use strict Diff-based UIA unread detector: ONLY reports a contact whose unread count/row actually increased!
+            string? sender = TryDetectNewlyChangedUnreadSenderViaUia(source);
             string finalSender = !string.IsNullOrWhiteSpace(sender) ? sender : appName;
             RecordAndEmit(new IslandMessage(source, appName, finalSender, cleanPreview, DateTime.Now, null, 0));
         });
     }
 
-    private static readonly Regex UiaUnreadSenderRegex = new(
-        @"^(.+?)\s+(?:\[\d+条\]|\d+条新消息|\d+条未读|有新消息|未读)",
+    private static readonly Regex UiaUnreadRowRegex = new(
+        @"^(.+?)\s+(?:\[(\d+)条\]|(\d+)条新消息|(\d+)条未读|(有新消息|未读))",
         RegexOptions.Compiled);
 
+    private static bool IsIgnoredWeChatRow(string name)
+    {
+        return name.Contains("折叠", StringComparison.Ordinal) ||
+               name.Contains("订阅号", StringComparison.Ordinal) ||
+               name.Contains("服务号", StringComparison.Ordinal) ||
+               name.Contains("公众号", StringComparison.Ordinal) ||
+               name.Equals("微信运动", StringComparison.Ordinal) ||
+               name.Equals("微信", StringComparison.Ordinal) ||
+               name.Equals("QQ", StringComparison.Ordinal);
+    }
+
+    private void RefreshUiaUnreadBaseline(IslandMessageSource source)
+    {
+        var snap = ScanUiaUnreadMap(source);
+        if (snap != null)
+            _uiaUnreadBaseline[source] = snap;
+    }
+
     /// <summary>
-    /// Official Windows UI Automation (non-invasive Accessibility API) fallback to read only the
-    /// unread contact/group name from an open/minimized WeChat/QQ window when Windows Toast is disabled.
-    /// Bounded strictly by element count so CPU cost stays negligible.
+    /// Diff-based UIA unread sender detection:
+    /// Compares current unread rows against previous baseline and ONLY returns a contact whose
+    /// unread count strictly increased (or newly became unread / changed raw preview).
+    /// NEVER blindly returns the top pinned old unread row!
     /// </summary>
-    private static string? TryReadUnreadSenderViaUia(IslandMessageSource source)
+    private string? TryDetectNewlyChangedUnreadSenderViaUia(IslandMessageSource source)
+    {
+        var current = ScanUiaUnreadMap(source);
+        if (current == null) return null;
+
+        _uiaUnreadBaseline.TryGetValue(source, out var prev);
+        _uiaUnreadBaseline[source] = current;
+
+        if (prev == null)
+        {
+            // No baseline yet: only trust if there is exactly ONE unread contact total
+            return current.Count == 1 ? current.Keys.First() : null;
+        }
+
+        var changed = new List<(string Name, int Delta)>();
+        foreach (var (name, info) in current)
+        {
+            if (!prev.TryGetValue(name, out var oldInfo))
+            {
+                changed.Add((name, info.Count));
+            }
+            else if (info.Count > oldInfo.Count)
+            {
+                changed.Add((name, info.Count - oldInfo.Count));
+            }
+            else if (!string.Equals(info.Raw, oldInfo.Raw, StringComparison.Ordinal))
+            {
+                changed.Add((name, 1));
+            }
+        }
+
+        if (changed.Count == 1)
+            return changed[0].Name;
+
+        // If multiple changed at the exact same tick, pick the one with largest unread jump if unambiguous
+        if (changed.Count > 1)
+        {
+            var ordered = changed.OrderByDescending(c => c.Delta).ToList();
+            if (ordered[0].Delta > ordered[1].Delta)
+                return ordered[0].Name;
+        }
+
+        return null;
+    }
+
+    private static Dictionary<string, (int Count, string Raw)>? ScanUiaUnreadMap(IslandMessageSource source)
     {
         try
         {
@@ -717,26 +861,38 @@ public sealed class MessageIslandService : IDisposable
             var root = AutomationElement.FromHandle(targetHwnd);
             if (root == null) return null;
 
-            // Search only ListItem elements (chat session rows), capped at first 20 rows for speed
+            var map = new Dictionary<string, (int Count, string Raw)>(StringComparer.Ordinal);
             var cond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem);
             var items = root.FindAll(TreeScope.Descendants, cond);
-            int limit = Math.Min(items.Count, 24);
+            int limit = Math.Min(items.Count, 30);
             for (int i = 0; i < limit; i++)
             {
-                string itemName = items[i].Current.Name ?? "";
+                string itemName = (items[i].Current.Name ?? "").Trim();
                 if (string.IsNullOrWhiteSpace(itemName)) continue;
 
-                var m = UiaUnreadSenderRegex.Match(itemName.Trim());
-                if (m.Success)
+                var m = UiaUnreadRowRegex.Match(itemName);
+                if (!m.Success) continue;
+
+                string candidate = m.Groups[1].Value.Trim();
+                if (candidate.Length is 0 or > 24 || IsIgnoredWeChatRow(candidate)) continue;
+
+                int count = 1;
+                for (int g = 2; g <= 4; g++)
                 {
-                    string candidate = m.Groups[1].Value.Trim();
-                    if (candidate.Length is > 0 and <= 24)
-                        return candidate;
+                    if (m.Groups[g].Success && int.TryParse(m.Groups[g].Value, out int parsed) && parsed > 0)
+                    {
+                        count = parsed;
+                        break;
+                    }
                 }
+                map[candidate] = (count, itemName);
             }
+            return map;
         }
-        catch { }
-        return null;
+        catch
+        {
+            return null;
+        }
     }
 
     private IslandMessageSource? ResolveChatProcessSource(uint pid)

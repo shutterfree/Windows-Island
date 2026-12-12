@@ -1,21 +1,64 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Island.Services;
 
-public sealed record AiChatMessage(string Role, string Text, bool HasImage = false);
+public enum ToolApprovalDecision
+{
+    AllowOnce,
+    AllowTaskSession,
+    Deny
+}
+
+public sealed record ToolApprovalRequest(
+    string ToolName,
+    string FriendlyAction,
+    string ArgumentsJson,
+    ToolRiskLevel Risk,
+    string SourceLabel);
+
+public sealed class AiChatMessage
+{
+    [JsonPropertyName("role")]
+    public string Role { get; set; } = "user";
+
+    [JsonPropertyName("text")]
+    public string Text { get; set; } = "";
+
+    [JsonPropertyName("hasImage")]
+    public bool HasImage { get; set; }
+
+    [JsonPropertyName("toolSteps")]
+    public List<string>? ToolSteps { get; set; }
+
+    public AiChatMessage() { }
+
+    public AiChatMessage(string role, string text, bool hasImage = false, List<string>? toolSteps = null)
+    {
+        Role = role;
+        Text = text;
+        HasImage = hasImage;
+        ToolSteps = toolSteps;
+    }
+}
+
 public sealed record AiPreset(string Name, string BaseUrl, string DefaultModel);
 
 /// <summary>
-/// Lightweight OpenAI-compatible multimodal SSE streaming client.
-/// Supports text & vision (JPEG base64 image_url) across OpenAI, DeepSeek, Qwen-VL, GLM-4V, Gemini, Ollama, etc.
+/// Multimodal OpenAI-compatible SSE streaming client with:
+/// - Persistent multi-turn conversation history (local JSON, 16-message context window)
+/// - Full streaming tool_calls accumulation + up to 12-step L3 Computer Use / MCP Agent loop
+/// - Closed-loop vision feedback (tool screenshots fed directly into next turn)
+/// - Three-tier safety approval hook (Safe / Interactive / HighRisk)
 /// </summary>
 public sealed class AiAssistantService
 {
@@ -29,10 +72,24 @@ public sealed class AiAssistantService
         new("本地 Ollama", "http://localhost:11434/v1", "llava")
     };
 
+    private const int MaxStoredMessages = 60;
+    private const int MaxContextMessages = 16;
+    private const int MaxAgentSteps = 12;
+
     private static readonly HttpClient StreamClient = CreateStreamClient();
+    private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
+
+    private readonly string _historyPath;
     private readonly List<AiChatMessage> _history = new();
 
     public IReadOnlyList<AiChatMessage> History => _history;
+
+    public AiAssistantService()
+    {
+        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "IslandWidget");
+        _historyPath = Path.Combine(dir, "ai_history.json");
+        LoadHistory();
+    }
 
     private static HttpClient CreateStreamClient()
     {
@@ -41,30 +98,71 @@ public sealed class AiAssistantService
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
             AutomaticDecompression = System.Net.DecompressionMethods.All
         };
-        var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(90) };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("WindowsIsland/3.5");
+        var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(120) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("WindowsIsland/4.0");
         return client;
     }
 
-    public void ClearHistory() => _history.Clear();
+    public void ClearHistory()
+    {
+        _history.Clear();
+        SaveHistory();
+    }
 
-    public async Task<string> StreamAskAsync(
+    private void LoadHistory()
+    {
+        try
+        {
+            if (!File.Exists(_historyPath)) return;
+            var loaded = JsonSerializer.Deserialize<List<AiChatMessage>>(File.ReadAllText(_historyPath));
+            if (loaded != null && loaded.Count > 0)
+            {
+                _history.Clear();
+                _history.AddRange(loaded.TakeLast(MaxStoredMessages));
+            }
+        }
+        catch { }
+    }
+
+    private void SaveHistory()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_historyPath)!);
+            File.WriteAllText(_historyPath, JsonSerializer.Serialize(_history, JsonOpts));
+        }
+        catch { }
+    }
+
+    private sealed class AccumulatedToolCall
+    {
+        public string Id { get; set; } = "";
+        public string Name { get; set; } = "";
+        public StringBuilder Arguments { get; } = new();
+    }
+
+    public async Task<string> RunAgentAsync(
         string baseUrl,
         string apiKey,
         string model,
         string userPrompt,
         byte[]? jpegImageBytes,
+        IReadOnlyList<ToolDefinition> tools,
+        Func<ToolApprovalRequest, CancellationToken, Task<ToolApprovalDecision>> confirmToolAsync,
+        Func<string, string, CancellationToken, Task<ToolExecutionResult>> executeToolAsync,
+        Func<string, string, string> describeTool,
         Action<string> onDelta,
+        Action<int, int, string, bool> onAgentStep,
         CancellationToken token)
     {
         string trimmedUrl = (baseUrl ?? "").Trim().TrimEnd('/');
         if (string.IsNullOrEmpty(trimmedUrl))
-            throw new InvalidOperationException("请先在「设置 → AI 助手」中填写 API 地址");
+            throw new InvalidOperationException("请先在「设置 → AI 与 MCP」中填写 API 地址");
 
         bool isLocal = trimmedUrl.Contains("localhost", StringComparison.OrdinalIgnoreCase) ||
                        trimmedUrl.Contains("127.0.0.1", StringComparison.OrdinalIgnoreCase);
         if (!isLocal && string.IsNullOrWhiteSpace(apiKey))
-            throw new InvalidOperationException("请先在「设置 → AI 助手」中填写 API Key");
+            throw new InvalidOperationException("请先在「设置 → AI 与 MCP」中填写 API Key");
 
         string endpoint = trimmedUrl.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase)
             ? trimmedUrl
@@ -74,13 +172,19 @@ public sealed class AiAssistantService
             ? "请帮我看看这张屏幕截图的内容，简洁清晰地解答或总结要点。"
             : userPrompt.Trim();
 
-        // Build messages payload (system + last 6 history turns + current turn with optional vision image)
+        bool hasTools = tools.Count > 0;
+        string systemPrompt = hasTools
+            ? "你是 Windows 灵动岛中的原生桌面 AI 助手（v4.0），支持连续多轮对话、看屏幕识图、L3 电脑操作以及外部 MCP 工具。" +
+              "当用户要求你操作电脑、打开软件、调节系统或调用 MCP 时，请主动使用工具分步完成：在执行鼠标点击前优先调用 capture_screen 或 inspect_ui_tree 获取准确坐标。" +
+              "普通问答请直接回答，不要无故调用工具。回答简洁清晰、直击重点。"
+            : "你是 Windows 灵动岛里的桌面 AI 助手。回答请尽量简洁、清晰、直击重点，适合在紧凑浮窗中快速阅读。";
+
         var msgList = new List<object>
         {
-            new { role = "system", content = "你是 Windows 灵动岛里的桌面 AI 助手。回答请尽量简洁、清晰、直击重点，适合在紧凑浮窗中快速阅读。" }
+            new { role = "system", content = systemPrompt }
         };
 
-        int skip = Math.Max(0, _history.Count - 6);
+        int skip = Math.Max(0, _history.Count - MaxContextMessages);
         for (int i = skip; i < _history.Count; i++)
             msgList.Add(new { role = _history[i].Role, content = _history[i].Text });
 
@@ -103,64 +207,238 @@ public sealed class AiAssistantService
         }
 
         _history.Add(new AiChatMessage("user", cleanPrompt, jpegImageBytes != null));
+        TrimAndSaveHistory();
 
-        var payload = new
+        object[]? openAiTools = null;
+        if (hasTools)
         {
-            model = string.IsNullOrWhiteSpace(model) ? "gpt-4o-mini" : model.Trim(),
-            messages = msgList,
-            stream = true,
-            temperature = 0.6
-        };
-
-        using var req = new HttpRequestMessage(HttpMethod.Post, endpoint)
-        {
-            Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
-        };
-        if (!string.IsNullOrWhiteSpace(apiKey))
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
-
-        using var resp = await StreamClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token);
-        if (!resp.IsSuccessStatusCode)
-        {
-            string errBody = await resp.Content.ReadAsStringAsync(token);
-            if (errBody.Length > 200) errBody = errBody[..200] + "…";
-            throw new InvalidOperationException($"接口返回 {(int)resp.StatusCode}：{errBody}");
-        }
-
-        var full = new StringBuilder();
-        using var stream = await resp.Content.ReadAsStreamAsync(token);
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-
-        string? line;
-        while ((line = await reader.ReadLineAsync(token)) != null)
-        {
-            if (token.IsCancellationRequested) break;
-            if (line.Length == 0) continue;
-
-            // Handle both SSE ("data: {...}") and non-streaming JSON fallback
-            if (line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            var tList = new List<object>(tools.Count);
+            foreach (var t in tools)
             {
-                string data = line[5..].Trim();
-                if (data == "[DONE]") break;
-                if (string.IsNullOrEmpty(data)) continue;
-                TryExtractDelta(data, full, onDelta);
+                JsonElement schemaEl;
+                try { schemaEl = JsonSerializer.Deserialize<JsonElement>(t.ParametersSchemaJson); }
+                catch { schemaEl = JsonSerializer.Deserialize<JsonElement>("""{"type":"object","properties":{}}"""); }
+
+                tList.Add(new
+                {
+                    type = "function",
+                    function = new
+                    {
+                        name = t.Name,
+                        description = t.Description,
+                        parameters = schemaEl
+                    }
+                });
             }
-            else if (line.StartsWith('{'))
+            openAiTools = tList.ToArray();
+        }
+
+        var toolLookup = tools.ToDictionary(t => t.Name, StringComparer.OrdinalIgnoreCase);
+        var executedStepLogs = new List<string>();
+        bool sessionAutoApprove = false;
+        var finalAnswerBuilder = new StringBuilder();
+        string effectiveModel = string.IsNullOrWhiteSpace(model) ? "gpt-4o-mini" : model.Trim();
+
+        for (int step = 1; step <= MaxAgentSteps; step++)
+        {
+            token.ThrowIfCancellationRequested();
+
+            var payloadDict = new Dictionary<string, object>
             {
-                TryExtractDelta(line, full, onDelta);
+                ["model"] = effectiveModel,
+                ["messages"] = msgList,
+                ["stream"] = true,
+                ["temperature"] = 0.5
+            };
+            if (openAiTools != null)
+            {
+                payloadDict["tools"] = openAiTools;
+                payloadDict["tool_choice"] = "auto";
+            }
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, endpoint)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(payloadDict), Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrWhiteSpace(apiKey))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
+
+            using var resp = await StreamClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token);
+            if (!resp.IsSuccessStatusCode)
+            {
+                string errBody = await resp.Content.ReadAsStringAsync(token);
+                // If model/endpoint does not support tools parameter, retry cleanly once without tools
+                if (openAiTools != null && step == 1 && (int)resp.StatusCode == 400 &&
+                    (errBody.Contains("tool", StringComparison.OrdinalIgnoreCase) || errBody.Contains("function", StringComparison.OrdinalIgnoreCase)))
+                {
+                    openAiTools = null;
+                    step = 0;
+                    continue;
+                }
+                if (errBody.Length > 220) errBody = errBody[..220] + "…";
+                throw new InvalidOperationException($"接口返回 {(int)resp.StatusCode}：{errBody}");
+            }
+
+            var turnText = new StringBuilder();
+            var toolCallsByIndex = new SortedDictionary<int, AccumulatedToolCall>();
+
+            using var stream = await resp.Content.ReadAsStreamAsync(token);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+
+            string? line;
+            while ((line = await reader.ReadLineAsync(token)) != null)
+            {
+                if (token.IsCancellationRequested) break;
+                if (line.Length == 0) continue;
+
+                if (line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                {
+                    string data = line[5..].Trim();
+                    if (data == "[DONE]") break;
+                    if (string.IsNullOrEmpty(data)) continue;
+                    ParseStreamChunk(data, turnText, toolCallsByIndex, chunk =>
+                    {
+                        finalAnswerBuilder.Append(chunk);
+                        onDelta(chunk);
+                    });
+                }
+                else if (line.StartsWith('{'))
+                {
+                    ParseStreamChunk(line, turnText, toolCallsByIndex, chunk =>
+                    {
+                        finalAnswerBuilder.Append(chunk);
+                        onDelta(chunk);
+                    });
+                }
+            }
+
+            // If no tool calls, this turn is the final assistant answer!
+            if (toolCallsByIndex.Count == 0)
+            {
+                break;
+            }
+
+            // Record assistant tool_calls message in OpenAI format
+            var callsPayload = new List<object>();
+            var callsOrdered = toolCallsByIndex.Values.ToList();
+            for (int idx = 0; idx < callsOrdered.Count; idx++)
+            {
+                var tc = callsOrdered[idx];
+                if (string.IsNullOrWhiteSpace(tc.Id)) tc.Id = $"call_{step}_{idx}";
+                callsPayload.Add(new
+                {
+                    id = tc.Id,
+                    type = "function",
+                    function = new { name = tc.Name, arguments = tc.Arguments.ToString() }
+                });
+            }
+
+            msgList.Add(new
+            {
+                role = "assistant",
+                content = turnText.Length > 0 ? turnText.ToString() : null,
+                tool_calls = callsPayload
+            });
+
+            // Execute each requested tool call with 3-tier safety check
+            byte[]? latestVisionFrame = null;
+            foreach (var tc in callsOrdered)
+            {
+                token.ThrowIfCancellationRequested();
+                string argsJson = tc.Arguments.ToString();
+                if (string.IsNullOrWhiteSpace(argsJson)) argsJson = "{}";
+
+                toolLookup.TryGetValue(tc.Name, out var def);
+                var risk = def?.Risk ?? ToolRiskLevel.Interactive;
+                string srcLabel = def?.SourceLabel ?? "工具";
+                string friendly = describeTool(tc.Name, argsJson);
+
+                bool approved = risk == ToolRiskLevel.Safe || (risk == ToolRiskLevel.Interactive && sessionAutoApprove);
+                if (!approved)
+                {
+                    var decision = await confirmToolAsync(new ToolApprovalRequest(tc.Name, friendly, argsJson, risk, srcLabel), token);
+                    if (decision == ToolApprovalDecision.AllowTaskSession && risk == ToolRiskLevel.Interactive)
+                    {
+                        sessionAutoApprove = true;
+                        approved = true;
+                    }
+                    else if (decision == ToolApprovalDecision.AllowOnce)
+                    {
+                        approved = true;
+                    }
+                }
+
+                ToolExecutionResult execResult;
+                if (!approved)
+                {
+                    executedStepLogs.Add($"已拒绝：{friendly}");
+                    execResult = new ToolExecutionResult("用户拒绝了此操作，请停止该动作或改为文字说明。", IsError: true);
+                }
+                else
+                {
+                    bool isDesktopAction = tc.Name is "capture_screen" or "mouse_action" or "keyboard_action" or "inspect_ui_tree" or "launch_app_or_url";
+                    onAgentStep(step, MaxAgentSteps, friendly, isDesktopAction);
+                    executedStepLogs.Add($"{srcLabel} · {friendly}");
+
+                    execResult = await executeToolAsync(tc.Name, argsJson, token);
+                    if (execResult.AttachedJpegBytes != null && execResult.AttachedJpegBytes.Length > 0)
+                        latestVisionFrame = execResult.AttachedJpegBytes;
+                }
+
+                msgList.Add(new
+                {
+                    role = "tool",
+                    tool_call_id = tc.Id,
+                    content = execResult.TextOutput
+                });
+            }
+
+            // If any tool captured a fresh screenshot (e.g. capture_screen), attach it for the next vision turn
+            if (latestVisionFrame != null)
+            {
+                string dataUri = "data:image/jpeg;base64," + Convert.ToBase64String(latestVisionFrame);
+                msgList.Add(new
+                {
+                    role = "user",
+                    content = new object[]
+                    {
+                        new { type = "text", text = "这是刚截取的最新屏幕画面，请结合当前界面继续完成任务，若已完成请简洁汇报结果。" },
+                        new { type = "image_url", image_url = new { url = dataUri, detail = "auto" } }
+                    }
+                });
+            }
+
+            if (turnText.Length > 0)
+            {
+                finalAnswerBuilder.Append("\n\n");
+                onDelta("\n\n");
             }
         }
 
-        string answer = full.ToString().Trim();
-        if (answer.Length > 0)
+        string finalAnswer = finalAnswerBuilder.ToString().Trim();
+        if (finalAnswer.Length == 0 && executedStepLogs.Count > 0)
+            finalAnswer = "已完成操作。";
+
+        if (finalAnswer.Length > 0 || executedStepLogs.Count > 0)
         {
-            _history.Add(new AiChatMessage("assistant", answer));
-            if (_history.Count > 12) _history.RemoveRange(0, _history.Count - 12);
+            _history.Add(new AiChatMessage("assistant", finalAnswer, hasImage: false, toolSteps: executedStepLogs.Count > 0 ? executedStepLogs : null));
+            TrimAndSaveHistory();
         }
-        return answer;
+        return finalAnswer;
     }
 
-    private static void TryExtractDelta(string json, StringBuilder full, Action<string> onDelta)
+    private void TrimAndSaveHistory()
+    {
+        if (_history.Count > MaxStoredMessages)
+            _history.RemoveRange(0, _history.Count - MaxStoredMessages);
+        SaveHistory();
+    }
+
+    private static void ParseStreamChunk(
+        string json,
+        StringBuilder turnText,
+        SortedDictionary<int, AccumulatedToolCall> toolCalls,
+        Action<string> onTextDelta)
     {
         try
         {
@@ -169,16 +447,56 @@ public sealed class AiAssistantService
                 return;
             var first = choices[0];
 
-            string? chunk = null;
-            if (first.TryGetProperty("delta", out var delta) && delta.TryGetProperty("content", out var dc))
-                chunk = dc.GetString();
-            else if (first.TryGetProperty("message", out var msg) && msg.TryGetProperty("content", out var mc))
-                chunk = mc.GetString();
+            JsonElement container;
+            if (first.TryGetProperty("delta", out var delta)) container = delta;
+            else if (first.TryGetProperty("message", out var msg)) container = msg;
+            else return;
 
-            if (!string.IsNullOrEmpty(chunk))
+            if (container.TryGetProperty("content", out var contentProp) && contentProp.ValueKind == JsonValueKind.String)
             {
-                full.Append(chunk);
-                onDelta(chunk);
+                string? chunk = contentProp.GetString();
+                if (!string.IsNullOrEmpty(chunk))
+                {
+                    turnText.Append(chunk);
+                    onTextDelta(chunk);
+                }
+            }
+
+            if (container.TryGetProperty("tool_calls", out var tcArr) && tcArr.ValueKind == JsonValueKind.Array)
+            {
+                int fallbackIdx = 0;
+                foreach (var tcEl in tcArr.EnumerateArray())
+                {
+                    int idx = tcEl.TryGetProperty("index", out var idxProp) && idxProp.TryGetInt32(out int parsedIdx)
+                        ? parsedIdx
+                        : fallbackIdx++;
+
+                    if (!toolCalls.TryGetValue(idx, out var acc))
+                    {
+                        acc = new AccumulatedToolCall();
+                        toolCalls[idx] = acc;
+                    }
+
+                    if (tcEl.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String)
+                    {
+                        string? idStr = idProp.GetString();
+                        if (!string.IsNullOrEmpty(idStr)) acc.Id = idStr;
+                    }
+
+                    if (tcEl.TryGetProperty("function", out var fnEl) && fnEl.ValueKind == JsonValueKind.Object)
+                    {
+                        if (fnEl.TryGetProperty("name", out var nameProp) && nameProp.ValueKind == JsonValueKind.String)
+                        {
+                            string? nameStr = nameProp.GetString();
+                            if (!string.IsNullOrEmpty(nameStr)) acc.Name += nameStr;
+                        }
+                        if (fnEl.TryGetProperty("arguments", out var argsProp) && argsProp.ValueKind == JsonValueKind.String)
+                        {
+                            string? argStr = argsProp.GetString();
+                            if (!string.IsNullOrEmpty(argStr)) acc.Arguments.Append(argStr);
+                        }
+                    }
+                }
             }
         }
         catch { }

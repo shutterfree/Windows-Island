@@ -35,6 +35,8 @@ public sealed class IslandConfig
     public string AiApiBaseUrl { get; set; } = "https://api.openai.com/v1";
     public string AiApiKey { get; set; } = "";
     public string AiModel { get; set; } = "gpt-4o-mini";
+    public bool EnableBuiltInL3Control { get; set; } = true;
+    public bool EnableMcpServer { get; set; } = true;
     public Dictionary<string, int> AppLaunchCounts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
