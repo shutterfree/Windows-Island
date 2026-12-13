@@ -15,6 +15,8 @@
 
 <img src="docs/images/ai-quick-bar.png" width="520" alt="悬停 AI 快捷提问与看屏幕"/>
 <br/>
+<img src="docs/images/volume-hud.png" width="360" alt="独立紧凑音量调节 HUD 胶囊"/>
+<br/>
 <img src="docs/images/wechat-capsule.png" width="520" alt="微信轻打开专属胶囊"/>
 <br/>
 <img src="docs/images/music-wave.png" width="520" alt="60fps 音乐歌词与对称波形"/>
@@ -49,7 +51,7 @@
 - **动态安全护栏 & DawnUI 脉冲胶囊**：安全查询自动放行；首次交互点 **「本次全程允许」** 即可 30 步全程无弹窗推进（遇到 PowerShell 或删除/支付等高危按钮仍自动二次拦截确认）；执行时顶部自动收起为 `356×54` **脉冲步数胶囊**，按 **`Esc`** 全局毫秒级急停。
 
 <div align="center">
-  <img src="docs/images/ai-panel.png" width="480" alt="AI 连续对话与识图面板"/>
+  <img src="docs/images/ai-panel.png" width="480" alt="AI 连续对话与 Computer Use 面板"/>
 </div>
 
 ### 2. 双向 MCP 协议（`Streamable HTTP 2025-03-26` + `stdio`）
