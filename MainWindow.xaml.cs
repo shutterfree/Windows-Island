@@ -10,6 +10,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Threading;
 using Island.Rendering;
@@ -55,8 +56,10 @@ public partial class MainWindow : Window
     private const double AiAgentWidth = 356;
     private const double AiAgentHeight = 54;
     private const double L2Width = 420;
-    private const double L2CompactHeight = 94;
-    private const double L2MediaHeight = 128;
+    private const double L2CompactHeight = 96;
+    private const double L2MediaHeight = 148;
+    private const double OsdCapsuleWidth = 280;
+    private const double OsdCapsuleHeight = 44;
     private const double L3Width = 460;
     private const double L3Height = 420;
     private const double TopMargin = 4;
@@ -98,18 +101,16 @@ public partial class MainWindow : Window
     private readonly AiAssistantService _ai = new();
     private readonly McpClientService _mcp = new();
     private readonly DesktopAutomationService _desktopAuto;
+    private readonly BrowserAutomationService _browserAuto = new();
     private readonly IslandMcpServerService _mcpServer;
     private readonly MediaCoordinator _media = new();
     private readonly MessageIslandService _messages = new();
     private readonly BackdropCaptureService _backdropCapture = new();
 
-    // Liquid Glass GPU rendering & spring animation
+    // Win11 Fluent Acrylic rendering & spring animation
     private readonly RectangleGeometry _glassClip = new();
     private readonly RectangleGeometry _contentClip = new();
     private readonly IslandSpringEngine _spring;
-    private LiquidGlassEffect? _glassEffect;
-    private ImageBrush? _pillDisplacementMap;
-    private ImageBrush? _panelDisplacementMap;
     private bool _usingPanelDisplacementMap;
     private double _smoothedBackdropLuma = 0.25;
 
@@ -128,17 +129,20 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _edgeWakeTimer;
     private readonly DispatcherTimer _fileDragPollTimer;
 
-    // Frozen reusable brushes (Native iPhone Pure-Black Dynamic Island + Apple Dark Mode palette)
-    private static readonly SolidColorBrush BrushTextPrimary = Freeze(new SolidColorBrush(Color.FromRgb(255, 255, 255)));
-    private static readonly SolidColorBrush BrushTextSecondary = Freeze(new SolidColorBrush(Color.FromRgb(152, 158, 172)));
-    private static readonly SolidColorBrush BrushCardBg = Freeze(new SolidColorBrush(Color.FromRgb(19, 21, 27)));
-    private static readonly SolidColorBrush BrushCardBorder = Freeze(new SolidColorBrush(Color.FromArgb(26, 255, 255, 255)));
-    private static readonly SolidColorBrush BrushHoverBg = Freeze(new SolidColorBrush(Color.FromRgb(32, 35, 44)));
-    private static readonly SolidColorBrush BrushAccent = Freeze(new SolidColorBrush(Color.FromRgb(10, 132, 255)));
+    // Frozen reusable brushes (Apple HIG macOS Dark + Windows 11 Fluent 2 cohesive palette)
+    private static readonly SolidColorBrush BrushTextPrimary = Freeze(new SolidColorBrush(Color.FromRgb(245, 245, 247)));
+    private static readonly SolidColorBrush BrushTextSecondary = Freeze(new SolidColorBrush(Color.FromRgb(152, 154, 162)));
+    private static readonly SolidColorBrush BrushCardBg = Freeze(new SolidColorBrush(Color.FromArgb(204, 22, 23, 27)));
+    private static readonly SolidColorBrush BrushCardBorder = Freeze(new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)));
+    private static readonly SolidColorBrush BrushHoverBg = Freeze(new SolidColorBrush(Color.FromArgb(28, 255, 255, 255)));
+    private static readonly SolidColorBrush BrushAccent = Freeze(new SolidColorBrush(Color.FromRgb(59, 130, 246)));
     private static readonly SolidColorBrush BrushWeChat = Freeze(new SolidColorBrush(Color.FromRgb(7, 193, 96)));
     private static readonly SolidColorBrush BrushQQ = Freeze(new SolidColorBrush(Color.FromRgb(18, 183, 245)));
-    private static readonly SolidColorBrush BrushDanger = Freeze(new SolidColorBrush(Color.FromRgb(255, 69, 58)));
-    private static readonly SolidColorBrush BrushNavSelected = Freeze(new SolidColorBrush(Color.FromRgb(42, 46, 58)));
+    private static readonly SolidColorBrush BrushDanger = Freeze(new SolidColorBrush(Color.FromRgb(239, 68, 68)));
+    private static readonly SolidColorBrush BrushNavSelected = Freeze(new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)));
+    private static readonly SolidColorBrush BrushSegmentActiveBorder = Freeze(new SolidColorBrush(Color.FromArgb(46, 255, 255, 255)));
+    private static readonly SolidColorBrush BrushDawnChalkPill = Freeze(new SolidColorBrush(Color.FromRgb(245, 245, 247)));
+    private static readonly SolidColorBrush BrushDawnInk = Freeze(new SolidColorBrush(Color.FromRgb(12, 12, 14)));
 
     private static readonly LinearGradientBrush PureBlackRimBrush = Freeze(new LinearGradientBrush
     {
@@ -327,58 +331,46 @@ public partial class MainWindow : Window
 
     private void InitLiquidGlassPipeline()
     {
-        _pillDisplacementMap = DisplacementMapGenerator.CreatePillMapBrush();
-        _panelDisplacementMap = DisplacementMapGenerator.CreatePanelMapBrush();
-        _glassEffect = LiquidGlassEffect.TryCreate(_pillDisplacementMap);
+        // Procedural seamless 128x128 monochrome micro-grain noise for authentic Win11 Fluent Acrylic
+        AcrylicNoiseLayer.Fill = BackdropCaptureService.CreateAcrylicNoiseBrush();
         ApplyGlassThemeSettings();
     }
 
     private void ApplyGlassThemeSettings()
     {
         var cfg = _config.Current;
-        bool needBackdropExclusion = cfg.HideFromCapture || cfg.ThemeMode != GlassThemeMode.PureBlack;
+        bool isAcrylic = cfg.ThemeMode == GlassThemeMode.Win11Acrylic;
+        bool needBackdropExclusion = cfg.HideFromCapture || isAcrylic;
         if (_hwnd != IntPtr.Zero)
             _backdropCapture.SetCaptureExclusion(_hwnd, needBackdropExclusion);
 
-        bool isLiquidOrCrystal = (cfg.ThemeMode == GlassThemeMode.LiquidGlass || cfg.ThemeMode == GlassThemeMode.CrystalGlass)
-                                 && _backdropCapture.IsExclusionSupported;
-        bool isCrystal = cfg.ThemeMode == GlassThemeMode.CrystalGlass;
-        bool isPureBlack = cfg.ThemeMode == GlassThemeMode.PureBlack;
+        bool acrylicActive = isAcrylic && _backdropCapture.IsExclusionSupported;
 
-        if (isLiquidOrCrystal)
+        if (acrylicActive)
         {
+            // Authentic Win11 Fluent Dark Acrylic: smooth Gaussian blur (ZERO refraction warp) + adaptive luminosity tint + micro-grain noise + 1px elevation rim
             LiquidGlassFilterLayer.Visibility = Visibility.Visible;
-            if (_glassEffect != null && cfg.EnableGlassRefraction)
-            {
-                _glassEffect.DisplacementScale = cfg.DisplacementScale;
-                _glassEffect.SaturationBoost = isCrystal ? 1.28 : 1.24;
-                _glassEffect.ChromaticStrength = 0.14;
-                _glassEffect.RefractionWeight = 1.0;
-                LiquidGlassFilterLayer.Effect = _glassEffect;
-            }
-            else
-            {
-                LiquidGlassFilterLayer.Effect = null;
-            }
-
-            FallbackBaseLayer.Background = Freeze(new SolidColorBrush(Color.FromArgb(205, 10, 12, 18)));
+            LiquidGlassFilterLayer.Effect = null;
+            FallbackBaseLayer.Background = Freeze(new SolidColorBrush(Color.FromArgb(215, 24, 25, 29)));
+            AcrylicNoiseLayer.Opacity = 0.036;
             ApplyAdaptiveGlassReadability(_smoothedBackdropLuma, immediate: true);
-            InnerShadowBorder.Opacity = 1.0;
+            InnerShadowBorder.Opacity = 0.55;
             SpecularRimBorder.BorderBrush = LiquidGlassRimBrush;
             RimOverlayLayer.Opacity = 1.0;
         }
-        else // PureBlack: authentic iPhone-native pitch black capsule with ultra-thin dark specular edge
+        else // PureBlack: authentic macOS / iPhone pitch black Dynamic Island with ultra-thin dark specular edge
         {
             LiquidGlassFilterLayer.Visibility = Visibility.Collapsed;
             LiquidGlassFilterLayer.Effect = null;
-            FallbackBaseLayer.Background = Brushes.Black;
+            FallbackBaseLayer.Background = Freeze(new SolidColorBrush(Color.FromRgb(6, 6, 8)));
             GlassTintScrim.Opacity = 0;
+            AcrylicNoiseLayer.Opacity = 0;
             InnerShadowBorder.Opacity = 0;
             SpecularRimBorder.BorderBrush = PureBlackRimBrush;
             RimOverlayLayer.Opacity = 1.0;
         }
 
-        if (isLiquidOrCrystal && !_isFullScreenHidden)
+        if (acrylicActive && !_isFullScreenHidden)
         {
             if (_backdropTimer != null && !_backdropTimer.IsEnabled) _backdropTimer.Start();
             RefreshBackdropNow();
@@ -389,62 +381,30 @@ public partial class MainWindow : Window
         }
     }
 
-    private static Color GetActiveGlassTint(bool expandedMenu, bool isCrystal, double luma)
-    {
-        // Adaptive readability: stays crystal-clear on dark wallpapers (luma <= 0.22),
-        // smoothly deepens into smoked obsidian glass over pure-white webpages/apps (luma >= 0.90)
-        // so white text & secondary labels ALWAYS remain crisp (>= 7:1 contrast).
-        double brightFactor = Math.Clamp((luma - 0.22) / 0.68, 0.0, 1.0);
-        double baseAlpha, whiteAlpha;
-        if (isCrystal)
-        {
-            baseAlpha = expandedMenu ? 112.0 : 68.0;
-            whiteAlpha = expandedMenu ? 194.0 : 176.0;
-        }
-        else
-        {
-            baseAlpha = expandedMenu ? 148.0 : 112.0;
-            whiteAlpha = expandedMenu ? 208.0 : 196.0;
-        }
-
-        byte alpha = (byte)Math.Clamp((int)Math.Round(baseAlpha + (whiteAlpha - baseAlpha) * brightFactor), 64, 218);
-        return Color.FromArgb(alpha, 10, 13, 21);
-    }
-
     private void ApplyAdaptiveGlassReadability(double measuredLuma, bool immediate)
     {
         _smoothedBackdropLuma = immediate
             ? Math.Clamp(measuredLuma, 0.0, 1.0)
             : Math.Clamp(_smoothedBackdropLuma * 0.55 + measuredLuma * 0.45, 0.0, 1.0);
 
-        var cfg = _config.Current;
-        if (cfg.ThemeMode == GlassThemeMode.PureBlack) return;
+        if (_config.Current.ThemeMode != GlassThemeMode.Win11Acrylic) return;
 
-        bool isCrystal = cfg.ThemeMode == GlassThemeMode.CrystalGlass;
-        double brightFactor = Math.Clamp((_smoothedBackdropLuma - 0.22) / 0.68, 0.0, 1.0);
+        // Authentic Win11 Dark Acrylic luminosity curve:
+        // Translucent velvety charcoal over dark wallpapers, smoothly deepening
+        // over pure-white webpages/documents so white Fluent text stays razor-crisp (>= 8:1).
+        double brightFactor = Math.Clamp((_smoothedBackdropLuma - 0.18) / 0.70, 0.0, 1.0);
+        double minAlpha = _usingPanelDisplacementMap ? 182.0 : 164.0;
+        double maxAlpha = _usingPanelDisplacementMap ? 228.0 : 216.0;
+        byte alpha = (byte)Math.Clamp((int)Math.Round(minAlpha + (maxAlpha - minAlpha) * brightFactor), 156, 232);
 
-        if (_glassEffect != null)
-        {
-            _glassEffect.TintColor = GetActiveGlassTint(_usingPanelDisplacementMap, isCrystal, _smoothedBackdropLuma);
-            double darkBoost = isCrystal ? 1.16 : cfg.BrightnessBoost;
-            double brightBoost = 0.88; // Prevent white background blowout
-            _glassEffect.BrightnessBoost = darkBoost + (brightBoost - darkBoost) * brightFactor;
-        }
-
-        double baseScrim = isCrystal ? 0.45 : 0.72;
-        GlassTintScrim.Opacity = Math.Clamp(baseScrim + (1.0 - baseScrim) * brightFactor, 0.4, 1.0);
+        GlassTintScrim.Background = Freeze(new SolidColorBrush(Color.FromArgb(alpha, 28, 29, 34)));
+        GlassTintScrim.Opacity = 1.0;
     }
 
     private void SwitchGlassFilterLayer(bool expandedMenu)
     {
-        if (_glassEffect == null || _pillDisplacementMap == null || _panelDisplacementMap == null) return;
         if (_usingPanelDisplacementMap == expandedMenu) return;
-
         _usingPanelDisplacementMap = expandedMenu;
-        _glassEffect.DisplacementMap = expandedMenu ? _panelDisplacementMap : _pillDisplacementMap;
-        _glassEffect.DisplacementScale = expandedMenu
-            ? _config.Current.DisplacementScale * 0.92
-            : _config.Current.DisplacementScale;
         ApplyAdaptiveGlassReadability(_smoothedBackdropLuma, immediate: true);
     }
 
@@ -464,6 +424,7 @@ public partial class MainWindow : Window
         _hwAlerts.AlertRaised += OnHardwareAlertRaised;
         _hwAlerts.GlobalEscapePressed += () => Dispatcher.BeginInvoke(CancelActiveAiRun);
         _hwAlerts.Start(_config.Current.HardwareAlertsEnabled, _sysMonitor);
+        App.ExternalWakeRequested += OnExternalWakeRequested;
 
         _fileShelf.Changed += OnFileShelfChanged;
         OnFileShelfChanged();
@@ -486,6 +447,25 @@ public partial class MainWindow : Window
 
         FetchWeatherDataAsync();
         UpdateAutoHideVisibility();
+
+        // Briefly pop a crisp startup confirmation capsule so the user always sees launch feedback even in Auto-Hide mode
+        ShowHardwareMicroAlert(new HardwareAlertEvent(
+            HardwareAlertKind.PowerPluggedIn,
+            "\uE734",
+            "灵动岛已就绪",
+            _config.Current.AutoHideEnabled ? "移至顶边或按 Alt+Space 随时召唤" : "悬停展开快捷栏 · 按 Alt+Space 问 AI",
+            Color.FromRgb(10, 132, 255)), customDurationSec: 2.6);
+    }
+
+    private void OnExternalWakeRequested()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_isFullScreenHidden) _isFullScreenHidden = false;
+            Visibility = Visibility.Visible;
+            SummonIsland(focusAiInput: false);
+            Activate();
+        });
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -510,6 +490,7 @@ public partial class MainWindow : Window
     {
         SystemParameters.StaticPropertyChanged -= OnDisplayMetricsChanged;
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        App.ExternalWakeRequested -= OnExternalWakeRequested;
         if (_hotKeyRegistered && _hwnd != IntPtr.Zero) UnregisterHotKey(_hwnd, HOTKEY_SUMMON_ID);
         RemoveClipboardFormatListener(_hwnd);
 
@@ -611,7 +592,11 @@ public partial class MainWindow : Window
 
         // L2 AI Quick Ask Bar events
         L2AiInput.TextChanged += (_, _) =>
-            L2AiPlaceholder.Visibility = string.IsNullOrEmpty(L2AiInput.Text) ? Visibility.Visible : Visibility.Collapsed;
+        {
+            bool empty = string.IsNullOrEmpty(L2AiInput.Text);
+            L2AiPlaceholder.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+            L2AiKeycapHint.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+        };
         L2AiInput.GotFocus += (_, _) => { _leaveL2Timer.Stop(); Activate(); };
         L2AiInput.KeyDown += (_, e) =>
         {
@@ -892,7 +877,7 @@ public partial class MainWindow : Window
             Rect activeViewbox = ComputeBackdropViewboxRect(_spring.Width.Value, _spring.Height.Value);
 
             var frame = await _backdropCapture.CaptureBackdropOffThreadAsync(
-                physX, physY, physW, physH, targetW, targetH, blurSigma, activeViewbox);
+                physX, physY, physW, physH, targetW, targetH, 18.0, activeViewbox);
 
             if (frame == null || _config.Current.ThemeMode == GlassThemeMode.PureBlack) return;
 
@@ -960,8 +945,6 @@ public partial class MainWindow : Window
 
         if (_config.Current.ThemeMode != GlassThemeMode.PureBlack)
         {
-            if (_glassEffect != null)
-                _glassEffect.SurfaceSize = new Size(w, h);
             UpdateBackdropViewbox(w, h);
         }
 
@@ -1058,12 +1041,19 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_isOsdVisible)
+        {
+            // Dedicated sleek Apple/Win11 compact HUD capsule (280x44, ZERO giant empty box!)
+            _spring.SetTargets(OsdCapsuleWidth, OsdCapsuleHeight, OsdCapsuleHeight * 0.5, statusOpacity: 0, panelOpacity: 0, messageOpacity: 0, snappy: true);
+            return;
+        }
+
         if (_state == IslandState.L2)
         {
             _backdropTimer.Interval = TimeSpan.FromMilliseconds(250);
             RefreshBackdropNow();
-            double targetH = _mediaState.IsPlaying || _isOsdVisible ? L2MediaHeight : L2CompactHeight;
-            double radius = targetH <= 56 ? targetH * 0.5 : 24;
+            double targetH = _mediaState.IsPlaying ? L2MediaHeight : L2CompactHeight;
+            double radius = targetH <= 56 ? targetH * 0.5 : 22;
             _spring.SetTargets(L2Width, targetH, radius, statusOpacity: 1, panelOpacity: 0, messageOpacity: 0, snappy);
             return;
         }
@@ -1324,8 +1314,16 @@ public partial class MainWindow : Window
             case "island_set_theme":
             {
                 string themeStr = args.TryGetProperty("theme", out var th) ? (th.GetString() ?? "PureBlack") : "PureBlack";
-                if (!Enum.TryParse<GlassThemeMode>(themeStr, true, out var mode))
-                    return ($"不支持的主题：{themeStr}（可选 PureBlack / LiquidGlass / CrystalGlass）", true);
+                GlassThemeMode mode;
+                if (themeStr.Equals("PureBlack", StringComparison.OrdinalIgnoreCase))
+                    mode = GlassThemeMode.PureBlack;
+                else if (themeStr.Equals("Win11Acrylic", StringComparison.OrdinalIgnoreCase) ||
+                         themeStr.Equals("Acrylic", StringComparison.OrdinalIgnoreCase) ||
+                         themeStr.Equals("LiquidGlass", StringComparison.OrdinalIgnoreCase) ||
+                         themeStr.Equals("CrystalGlass", StringComparison.OrdinalIgnoreCase))
+                    mode = GlassThemeMode.Win11Acrylic;
+                else
+                    return ($"不支持的主题：{themeStr}（可选 PureBlack / Win11Acrylic）", true);
 
                 await Dispatcher.InvokeAsync(() =>
                 {
@@ -1500,10 +1498,10 @@ public partial class MainWindow : Window
 
     private void OnSystemVolumeChanged(double volume)
     {
-        Dispatcher.BeginInvoke(() => ShowOsd($"音量 {volume:F0}%"));
+        Dispatcher.BeginInvoke(() => ShowOsd($"音量 {volume:F0}%", volume));
     }
 
-    private void ShowOsd(string text)
+    private void ShowOsd(string text, double? progressPercent = null)
     {
         if (_state == IslandState.L3)
         {
@@ -1512,13 +1510,28 @@ public partial class MainWindow : Window
         }
 
         _isOsdVisible = true;
-        OsdBannerText.Text = text;
+        if (progressPercent.HasValue)
+        {
+            double pct = Math.Clamp(progressPercent.Value, 0, 100);
+            OsdIconText.Text = pct <= 0.5 ? "\uE74F" : pct < 34 ? "\uE993" : pct < 67 ? "\uE994" : "\uE995";
+            OsdProgressHost.Visibility = Visibility.Visible;
+            OsdBannerText.Visibility = Visibility.Collapsed;
+            OsdPercentText.Visibility = Visibility.Visible;
+            OsdPercentText.Text = $"{pct:F0}%";
+            OsdProgressFill.Width = Math.Max(pct > 0 ? 5 : 0, 174.0 * (pct / 100.0));
+        }
+        else
+        {
+            OsdIconText.Text = "\uE946";
+            OsdProgressHost.Visibility = Visibility.Collapsed;
+            OsdPercentText.Visibility = Visibility.Collapsed;
+            OsdBannerText.Visibility = Visibility.Visible;
+            OsdBannerText.Text = text;
+        }
+
         OsdBanner.Visibility = Visibility.Visible;
         OsdBanner.Opacity = 1;
-
-        if (_state == IslandState.L1)
-            _state = IslandState.L2;
-
+        UpdateAutoHideVisibility();
         ComputeAndAnimateState(snappy: true);
         _osdDismissTimer.Stop();
         _osdDismissTimer.Start();
@@ -1531,6 +1544,7 @@ public partial class MainWindow : Window
         OsdBanner.Opacity = 0;
         OsdBanner.Visibility = Visibility.Collapsed;
 
+        UpdateAutoHideVisibility();
         if (_state == IslandState.L2 && !_isPointerOver && _activeMessage == null)
             TransitionToL1();
         else
@@ -1696,24 +1710,26 @@ public partial class MainWindow : Window
             if (_musicPlayGlyph != null) _musicPlayGlyph.Text = snapshot.IsPlaying ? "\uE769" : "\uE768";
 
             L2MediaSourceText.Text = snapshot.SourceLabel;
-            L2MediaSourceBadge.Background = snapshot.SourceKind switch
-            {
-                MediaSourceKind.NetEase => Freeze(new SolidColorBrush(Color.FromArgb(145, 220, 38, 38))),
-                MediaSourceKind.QQMusic => Freeze(new SolidColorBrush(Color.FromArgb(145, 22, 163, 74))),
-                _ => BrushCardBg
-            };
+            L2MediaSubText.Text = string.IsNullOrWhiteSpace(snapshot.Artist)
+                ? snapshot.SourceLabel
+                : $"{snapshot.Artist} · {snapshot.SourceLabel}";
 
             if (snapshot.AlbumArt != null)
             {
                 L1CoverImage.Source = snapshot.AlbumArt;
                 L1CoverImage.Visibility = Visibility.Visible;
                 L1CoverFallback.Visibility = Visibility.Collapsed;
+                L2CoverImage.Source = snapshot.AlbumArt;
+                L2CoverImage.Visibility = Visibility.Visible;
+                L2CoverFallback.Visibility = Visibility.Collapsed;
                 if (trackChanged) ApplyWaveformPaletteFromCover(snapshot.AlbumArt, snapshot.SourceKind);
             }
             else
             {
                 L1CoverImage.Visibility = Visibility.Collapsed;
                 L1CoverFallback.Visibility = Visibility.Visible;
+                L2CoverImage.Visibility = Visibility.Collapsed;
+                L2CoverFallback.Visibility = Visibility.Visible;
                 if (trackChanged) ApplyWaveformPaletteFromCover(null, snapshot.SourceKind);
             }
 
@@ -1753,18 +1769,71 @@ public partial class MainWindow : Window
     private void UpdateCompactLyricDisplay()
     {
         var lyrics = _media.CurrentLyrics;
-        string display;
-        if (_currentLyricIndex >= 0 && _currentLyricIndex < lyrics.Count)
-            display = lyrics[_currentLyricIndex].Text;
-        else if (!string.IsNullOrWhiteSpace(_mediaState.Title))
-            display = string.IsNullOrWhiteSpace(_mediaState.Artist)
-                ? _mediaState.Title
-                : $"{_mediaState.Title} · {_mediaState.Artist}";
-        else
-            display = "等待播放";
+        string? lyricLine = (_currentLyricIndex >= 0 && _currentLyricIndex < lyrics.Count)
+            ? lyrics[_currentLyricIndex].Text?.Trim()
+            : null;
 
-        L1LyricText.Text = display;
-        L2LyricText.Text = display;
+        // Skip noisy LRC credit metadata lines ("作曲 :", "作词 :", "编曲 :", "制作人 :") in favor of the actual song title
+        if (!string.IsNullOrEmpty(lyricLine) &&
+            (lyricLine.StartsWith("作曲", StringComparison.Ordinal) ||
+             lyricLine.StartsWith("作词", StringComparison.Ordinal) ||
+             lyricLine.StartsWith("编曲", StringComparison.Ordinal) ||
+             lyricLine.StartsWith("制作人", StringComparison.Ordinal) ||
+             lyricLine.StartsWith("录音", StringComparison.Ordinal) ||
+             lyricLine.StartsWith("混音", StringComparison.Ordinal)))
+        {
+            lyricLine = null;
+        }
+
+        string fallbackTitle = !string.IsNullOrWhiteSpace(_mediaState.Title)
+            ? _mediaState.Title
+            : "等待播放";
+
+        string l1Next = !string.IsNullOrEmpty(lyricLine)
+            ? lyricLine
+            : (string.IsNullOrWhiteSpace(_mediaState.Artist) ? fallbackTitle : $"{fallbackTitle} · {_mediaState.Artist}");
+        string l2Next = !string.IsNullOrEmpty(lyricLine) ? lyricLine : fallbackTitle;
+
+        AnimateLyricTextChange(L1LyricText, L1LyricSlide, l1Next);
+        AnimateLyricTextChange(L2LyricText, L2LyricSlide, l2Next);
+    }
+
+    /// <summary>
+    /// Apple Music / iOS Dynamic Island smooth cross-slide-fade lyric transition:
+    /// outgoing text glides up -7px while fading out (105ms), incoming text rises from +9px into place (240ms).
+    /// </summary>
+    private static void AnimateLyricTextChange(TextBlock target, TranslateTransform slide, string nextText)
+    {
+        if (string.Equals(target.Text, nextText, StringComparison.Ordinal)) return;
+
+        // First populate without unnecessary fade-out delay
+        if (string.IsNullOrEmpty(target.Text) || target.Text == "等待播放")
+        {
+            target.Text = nextText;
+            slide.BeginAnimation(TranslateTransform.YProperty, null);
+            target.BeginAnimation(OpacityProperty, null);
+            slide.Y = 0;
+            target.Opacity = 1;
+            return;
+        }
+
+        var easeIn = new CubicEase { EasingMode = EasingMode.EaseIn };
+        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+        var outFade = new DoubleAnimation(target.Opacity, 0.0, TimeSpan.FromMilliseconds(105)) { EasingFunction = easeIn };
+        var outSlide = new DoubleAnimation(slide.Y, -7.0, TimeSpan.FromMilliseconds(105)) { EasingFunction = easeIn };
+
+        outFade.Completed += (_, _) =>
+        {
+            target.Text = nextText;
+            var inFade = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = easeOut };
+            var inSlide = new DoubleAnimation(9.0, 0.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = easeOut };
+            target.BeginAnimation(OpacityProperty, inFade);
+            slide.BeginAnimation(TranslateTransform.YProperty, inSlide);
+        };
+
+        target.BeginAnimation(OpacityProperty, outFade);
+        slide.BeginAnimation(TranslateTransform.YProperty, outSlide);
     }
 
     private void UpdateL1WaveRunningState(bool shouldRun)
@@ -1894,6 +1963,7 @@ public partial class MainWindow : Window
 
         if (_state == IslandState.L3 && _currentPanelKey == "音乐" && _lyricStack != null)
         {
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
             for (int i = 0; i < _lyricStack.Children.Count; i++)
             {
                 if (_lyricStack.Children[i] is TextBlock tb)
@@ -1901,20 +1971,59 @@ public partial class MainWindow : Window
                     bool active = i == idx;
                     tb.Foreground = active ? BrushTextPrimary : BrushTextSecondary;
                     tb.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
-                    tb.FontSize = active ? 15 : 13;
-                    tb.Opacity = active ? 1.0 : 0.52;
+                    tb.BeginAnimation(OpacityProperty, new DoubleAnimation(active ? 1.0 : 0.42, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease });
+
+                    if (tb.RenderTransform is ScaleTransform sc)
+                    {
+                        double targetScale = active ? 1.08 : 0.96;
+                        sc.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(targetScale, TimeSpan.FromMilliseconds(260)) { EasingFunction = ease });
+                        sc.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(targetScale, TimeSpan.FromMilliseconds(260)) { EasingFunction = ease });
+                    }
+
                     if (active && _lyricScroll != null)
                     {
                         try
                         {
                             double y = tb.TranslatePoint(new Point(0, 0), _lyricStack).Y;
-                            _lyricScroll.ScrollToVerticalOffset(Math.Max(0, y - 42));
+                            SmoothScrollLyricsTo(Math.Max(0, y - 42));
                         }
                         catch { }
                     }
                 }
             }
         }
+    }
+
+    private DispatcherTimer? _lyricScrollAnimTimer;
+    private double _lyricScrollTargetOffset;
+
+    private void SmoothScrollLyricsTo(double targetOffset)
+    {
+        _lyricScrollTargetOffset = targetOffset;
+        if (_lyricScrollAnimTimer == null)
+        {
+            _lyricScrollAnimTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16) };
+            _lyricScrollAnimTimer.Tick += (_, _) =>
+            {
+                if (_lyricScroll == null || _state != IslandState.L3 || _currentPanelKey != "音乐")
+                {
+                    _lyricScrollAnimTimer.Stop();
+                    return;
+                }
+                double cur = _lyricScroll.VerticalOffset;
+                double diff = _lyricScrollTargetOffset - cur;
+                if (Math.Abs(diff) < 0.8)
+                {
+                    _lyricScroll.ScrollToVerticalOffset(_lyricScrollTargetOffset);
+                    _lyricScrollAnimTimer.Stop();
+                }
+                else
+                {
+                    _lyricScroll.ScrollToVerticalOffset(cur + diff * 0.22);
+                }
+            };
+        }
+        if (!_lyricScrollAnimTimer.IsEnabled) _lyricScrollAnimTimer.Start();
     }
 
     private void UpdateClock()

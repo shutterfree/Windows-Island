@@ -27,15 +27,15 @@ public partial class MainWindow
     private static readonly Lazy<CoreAudioController> LazyAudioController = new(() => new CoreAudioController());
     private CancellationTokenSource? _appsPanelCts;
 
-    // Apple Bento top-lit dark obsidian surface & hairline bevel brushes
+    // Fluent / DawnUI Translucent Obsidian Surfaces (lets Win11 Acrylic breathe subtly through L3 cards!)
     private static readonly LinearGradientBrush BentoCardSurfaceBrush = Freeze(new LinearGradientBrush
     {
         StartPoint = new Point(0, 0),
         EndPoint = new Point(0, 1),
         GradientStops = new GradientStopCollection
         {
-            new GradientStop(Color.FromRgb(27, 30, 40), 0.0),
-            new GradientStop(Color.FromRgb(18, 20, 27), 1.0)
+            new GradientStop(Color.FromArgb(204, 24, 25, 29), 0.0),
+            new GradientStop(Color.FromArgb(214, 17, 18, 22), 1.0)
         }
     });
 
@@ -45,8 +45,8 @@ public partial class MainWindow
         EndPoint = new Point(0, 1),
         GradientStops = new GradientStopCollection
         {
-            new GradientStop(Color.FromArgb(42, 255, 255, 255), 0.0),
-            new GradientStop(Color.FromArgb(14, 255, 255, 255), 1.0)
+            new GradientStop(Color.FromArgb(40, 255, 255, 255), 0.0),
+            new GradientStop(Color.FromArgb(18, 255, 255, 255), 1.0)
         }
     });
 
@@ -56,8 +56,8 @@ public partial class MainWindow
         EndPoint = new Point(0, 1),
         GradientStops = new GradientStopCollection
         {
-            new GradientStop(Color.FromRgb(38, 42, 56), 0.0),
-            new GradientStop(Color.FromRgb(26, 29, 39), 1.0)
+            new GradientStop(Color.FromArgb(220, 34, 36, 42), 0.0),
+            new GradientStop(Color.FromArgb(228, 25, 27, 32), 1.0)
         }
     });
 
@@ -87,14 +87,18 @@ public partial class MainWindow
             var pill = new Border
             {
                 Background = Brushes.Transparent,
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(13, 5.5, 13, 5.5),
+                BorderBrush = Brushes.Transparent,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(13, 4.5, 13, 4.5),
                 Child = txt
             };
             var btn = new Button
             {
                 Tag = key,
                 Content = pill,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                VerticalContentAlignment = VerticalAlignment.Stretch,
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
                 Padding = new Thickness(0),
@@ -133,7 +137,8 @@ public partial class MainWindow
             if (btn.Content is Border pill && pill.Child is TextBlock txt)
             {
                 pill.Background = active ? BrushNavSelected : Brushes.Transparent;
-                txt.Foreground = active ? Brushes.White : BrushTextSecondary;
+                pill.BorderBrush = active ? BrushSegmentActiveBorder : Brushes.Transparent;
+                txt.Foreground = active ? BrushTextPrimary : BrushTextSecondary;
                 txt.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
             }
         }
@@ -149,17 +154,18 @@ public partial class MainWindow
             ("天气", "天气")
         };
 
-        var row = new Grid { Margin = new Thickness(0, 0, 0, 11) };
+        var row = new Grid();
         for (int i = 0; i < subTabs.Length; i++)
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         var well = new Border
         {
-            Background = Freeze(new SolidColorBrush(Color.FromRgb(13, 15, 21))),
+            Background = Freeze(new SolidColorBrush(Color.FromArgb(18, 255, 255, 255))),
             BorderBrush = BrushCardBorder,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(3)
+            CornerRadius = new CornerRadius(11),
+            Padding = new Thickness(3),
+            Margin = new Thickness(0, 0, 0, 12)
         };
 
         for (int i = 0; i < subTabs.Length; i++)
@@ -171,20 +177,25 @@ public partial class MainWindow
             var pill = new Border
             {
                 Background = isSel ? BrushNavSelected : Brushes.Transparent,
-                CornerRadius = new CornerRadius(9),
-                Padding = new Thickness(0, 5, 0, 5),
+                BorderBrush = isSel ? BrushSegmentActiveBorder : Brushes.Transparent,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(6, 5, 6, 5),
                 Child = new TextBlock
                 {
                     Text = subLabel,
                     FontSize = 11.5,
                     FontWeight = isSel ? FontWeights.SemiBold : FontWeights.Normal,
-                    Foreground = isSel ? Brushes.White : BrushTextSecondary,
-                    HorizontalAlignment = HorizontalAlignment.Center
+                    Foreground = isSel ? BrushTextPrimary : BrushTextSecondary,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
                 }
             };
             var b = new Button
             {
                 Content = pill,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                VerticalContentAlignment = VerticalAlignment.Stretch,
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
                 Padding = new Thickness(0),
@@ -458,8 +469,8 @@ public partial class MainWindow
 
     private void EnterAiAgentCapsule(int step, int maxSteps, string friendlyAction)
     {
-        AiAgentTitleText.Text = $"AI 操作中 · 步骤 {step}/{maxSteps}";
-        AiAgentStepText.Text = $"{friendlyAction} · 按 Esc 急停";
+        AiAgentTitleText.Text = $"AI 连续操作 · {step:00}/{maxSteps:00}";
+        AiAgentStepText.Text = $"{friendlyAction} · Esc 急停";
         if (_state != IslandState.AiAgent)
         {
             _state = IslandState.AiAgent;
@@ -572,10 +583,13 @@ public partial class MainWindow
         {
             var cfg = _config.Current;
 
-            // Gather Built-in L3 Desktop tools + Lazy-connected External MCP tools (e.g. Muse)
+            // Gather Built-in Codex-grade Desktop + Edge/Chrome CDP Browser tools + External MCP tools
             var tools = new List<ToolDefinition>();
             if (cfg.EnableBuiltInL3Control)
+            {
                 tools.AddRange(DesktopAutomationService.GetToolDefinitions());
+                tools.AddRange(BrowserAutomationService.GetToolDefinitions());
+            }
 
             var mcpTools = await _mcp.EnsureConnectedToolsAsync(cts.Token);
             if (mcpTools.Count > 0)
@@ -590,12 +604,14 @@ public partial class MainWindow
                 vision?.JpegBytes,
                 tools,
                 confirmToolAsync: RequestToolApprovalOnUiAsync,
-                executeToolAsync: (name, args, ct) => _mcp.HasTool(name)
-                    ? _mcp.CallToolAsync(name, args, ct)
-                    : _desktopAuto.ExecuteAsync(name, args, ct),
-                describeTool: (name, args) => _mcp.HasTool(name)
-                    ? _mcp.GetToolFriendlyName(name)
-                    : DesktopAutomationService.DescribeActionFriendly(name, args),
+                executeToolAsync: (name, args, ct) =>
+                    _mcp.HasTool(name) ? _mcp.CallToolAsync(name, args, ct) :
+                    BrowserAutomationService.IsBrowserTool(name) ? _browserAuto.ExecuteAsync(name, args, ct) :
+                    _desktopAuto.ExecuteAsync(name, args, ct),
+                describeTool: (name, args) =>
+                    _mcp.HasTool(name) ? _mcp.GetToolFriendlyName(name) :
+                    BrowserAutomationService.IsBrowserTool(name) ? _browserAuto.DescribeActionFriendly(name, args) :
+                    _desktopAuto.DescribeActionFriendly(name, args),
                 onDelta: delta =>
                 {
                     sb.Append(delta);
@@ -624,11 +640,13 @@ public partial class MainWindow
                             _aiLiveStepsPanel.Visibility = Visibility.Visible;
                             _aiLiveStepsPanel.Children.Add(new Border
                             {
-                                Background = Freeze(new SolidColorBrush(Color.FromArgb(30, 167, 139, 250))),
+                                Background = Freeze(new SolidColorBrush(Color.FromArgb(20, 255, 255, 255))),
+                                BorderBrush = Freeze(new SolidColorBrush(Color.FromArgb(28, 255, 255, 255))),
+                                BorderThickness = new Thickness(1),
                                 CornerRadius = new CornerRadius(7),
                                 Padding = new Thickness(7, 3, 7, 3),
                                 Margin = new Thickness(0, 0, 0, 4),
-                                Child = new TextBlock { Text = $"▸ {friendly}", Foreground = Freeze(new SolidColorBrush(Color.FromRgb(196, 181, 253))), FontSize = 11, TextTrimming = TextTrimming.CharacterEllipsis }
+                                Child = new TextBlock { Text = $"● {step:00} · {friendly}", Foreground = Freeze(new SolidColorBrush(Color.FromRgb(147, 197, 253))), FontSize = 11, TextTrimming = TextTrimming.CharacterEllipsis }
                             });
                             _aiChatScroll?.ScrollToEnd();
                         }
@@ -636,7 +654,8 @@ public partial class MainWindow
                             EnterAiAgentCapsule(step, maxSteps, friendly);
                     });
                 },
-                token: cts.Token);
+                token: cts.Token,
+                evaluateRisk: (name, args, risk) => _desktopAuto.EvaluateRisk(name, args, risk));
         }
         catch (OperationCanceledException)
         {
@@ -689,10 +708,10 @@ public partial class MainWindow
 
         return new Border
         {
-            Background = Freeze(new SolidColorBrush(Color.FromArgb(225, 16, 98, 214))),
-            BorderBrush = Freeze(new SolidColorBrush(Color.FromArgb(48, 255, 255, 255))),
+            Background = Freeze(new SolidColorBrush(Color.FromArgb(38, 255, 255, 255))),
+            BorderBrush = Freeze(new SolidColorBrush(Color.FromArgb(46, 255, 255, 255))),
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(15, 15, 4, 15),
+            CornerRadius = new CornerRadius(14, 14, 4, 14),
             Padding = new Thickness(12, 8, 12, 8),
             Margin = new Thickness(48, 0, 2, 9),
             HorizontalAlignment = HorizontalAlignment.Right,
@@ -716,11 +735,13 @@ public partial class MainWindow
             {
                 stepsWrap.Children.Add(new Border
                 {
-                    Background = Freeze(new SolidColorBrush(Color.FromArgb(24, 167, 139, 250))),
+                    Background = Freeze(new SolidColorBrush(Color.FromArgb(18, 255, 255, 255))),
+                    BorderBrush = Freeze(new SolidColorBrush(Color.FromArgb(26, 255, 255, 255))),
+                    BorderThickness = new Thickness(1),
                     CornerRadius = new CornerRadius(6),
                     Padding = new Thickness(7, 2.5, 7, 2.5),
                     Margin = new Thickness(0, 0, 0, 3),
-                    Child = new TextBlock { Text = $"✓ {s}", Foreground = Freeze(new SolidColorBrush(Color.FromRgb(196, 181, 253))), FontSize = 10.5, TextTrimming = TextTrimming.CharacterEllipsis }
+                    Child = new TextBlock { Text = $"✓ {s}", Foreground = Freeze(new SolidColorBrush(Color.FromRgb(147, 197, 253))), FontSize = 10.5, TextTrimming = TextTrimming.CharacterEllipsis }
                 });
             }
             if (msg.ToolSteps.Count > 4)
@@ -794,24 +815,28 @@ public partial class MainWindow
         var mcpStatuses = _mcp.GetServerStatuses();
         int mcpEnabledCount = mcpStatuses.Count(s => s.Enabled);
         string capBadge = _config.Current.EnableBuiltInL3Control
-            ? (mcpEnabledCount > 0 ? $"L3 + {mcpEnabledCount} MCP" : "L3 控电脑")
+            ? (mcpEnabledCount > 0 ? $"桌面+浏览器 · {mcpEnabledCount} MCP" : "桌面 L3 · 浏览器 CDP")
             : (mcpEnabledCount > 0 ? $"{mcpEnabledCount} MCP" : "纯对话");
 
         var modelBadge = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        modelBadge.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = BrushAccent, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center });
         modelBadge.Children.Add(new TextBlock
         {
             Text = string.IsNullOrWhiteSpace(_config.Current.AiModel) ? "未配置模型" : _config.Current.AiModel,
-            Foreground = BrushTextSecondary,
+            Foreground = BrushTextPrimary,
             FontSize = 11.5,
+            FontWeight = FontWeights.Medium,
             VerticalAlignment = VerticalAlignment.Center
         });
         modelBadge.Children.Add(new Border
         {
-            Background = Freeze(new SolidColorBrush(Color.FromArgb(30, 167, 139, 250))),
-            CornerRadius = new CornerRadius(6),
-            Padding = new Thickness(6, 1.5, 6, 1.5),
+            Background = Freeze(new SolidColorBrush(Color.FromArgb(20, 255, 255, 255))),
+            BorderBrush = Freeze(new SolidColorBrush(Color.FromArgb(30, 255, 255, 255))),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(7),
+            Padding = new Thickness(7, 1.5, 7, 1.5),
             Margin = new Thickness(7, 0, 0, 0),
-            Child = new TextBlock { Text = capBadge, Foreground = Freeze(new SolidColorBrush(Color.FromRgb(196, 181, 253))), FontSize = 10, FontWeight = FontWeights.SemiBold }
+            Child = new TextBlock { Text = capBadge, Foreground = Freeze(new SolidColorBrush(Color.FromRgb(147, 197, 253))), FontSize = 10, FontWeight = FontWeights.Medium }
         });
         topRow.Children.Add(modelBadge);
 
@@ -842,14 +867,14 @@ public partial class MainWindow
 
         if (_ai.History.Count == 0 && streamingUserPrompt == null)
         {
-            var welcome = new StackPanel { Margin = new Thickness(2, 16, 2, 10) };
-            welcome.Children.Add(new TextBlock { Text = "极简 AI · L3 控电脑 · MCP", Foreground = BrushTextPrimary, FontSize = 14.5, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 6) });
+            var welcome = new StackPanel { Margin = new Thickness(2, 14, 2, 10) };
+            welcome.Children.Add(new TextBlock { Text = "Computer Use · 桌面与浏览器连续操控", Foreground = BrushTextPrimary, FontSize = 14, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 6) });
             welcome.Children.Add(new TextBlock
             {
-                Text = "• 直接连续对话，自动记住上下文\n• 说「帮我打开记事本写一段总结」或「把音量调到 30%」即可 L3 控电脑\n• 在「设置 → MCP」可接入任意外部 MCP，也可复制灵动岛 MCP 地址给其他 AI 调用\n• 执行桌面操作时自动收起为顶部胶囊，按 Esc 随时急停",
+                Text = "• 桌面连操：自动扫描应用、按编号操作控件、最多 30 步连续完成任务\n• 浏览器操控：内置 Edge/Chrome CDP 引擎，直接打开网页、搜索、点链接、填表单\n• 纯文本模型兼容：即使 DeepSeek 也能靠编号无障碍树与 DOM 精准控电脑\n• 首次点「本次全程允许」后自动收起顶部脉冲胶囊，按 Esc 随时急停",
                 Foreground = BrushTextSecondary,
-                FontSize = 12,
-                LineHeight = 21,
+                FontSize = 11.8,
+                LineHeight = 20.5,
                 TextWrapping = TextWrapping.Wrap
             });
             _aiChatStack.Children.Add(CreateGlassCard(welcome, new Thickness(14)));
@@ -967,13 +992,13 @@ public partial class MainWindow
             Content = new TextBlock
             {
                 Text = _aiIsStreaming ? "\uE71A" : "\uE724",
-                FontFamily = new FontFamily("Segoe MDL2 Assets"),
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
                 FontSize = 11.5,
-                Foreground = Brushes.White
+                Foreground = _aiIsStreaming ? Brushes.White : BrushDawnInk
             },
             Width = 30,
             Height = 30,
-            Background = _aiIsStreaming ? BrushDanger : BrushAccent,
+            Background = _aiIsStreaming ? BrushDanger : BrushDawnChalkPill,
             BorderThickness = new Thickness(0),
             ToolTip = _aiIsStreaming ? "停止 (Esc)" : "发送 (Enter)"
         };
@@ -1806,11 +1831,13 @@ public partial class MainWindow
                 {
                     Text = ly.Text,
                     Foreground = BrushTextSecondary,
-                    FontSize = 13,
-                    Opacity = 0.55,
-                    Margin = new Thickness(4, 6, 4, 6),
+                    FontSize = 13.5,
+                    Opacity = 0.44,
+                    Margin = new Thickness(6, 6, 6, 6),
                     TextWrapping = TextWrapping.Wrap,
-                    TextAlignment = TextAlignment.Center
+                    TextAlignment = TextAlignment.Center,
+                    RenderTransformOrigin = new Point(0.5, 0.5),
+                    RenderTransform = new ScaleTransform(0.96, 0.96)
                 });
             }
         }
@@ -1830,7 +1857,7 @@ public partial class MainWindow
         border.Child = new TextBlock
         {
             Text = glyph,
-            FontFamily = new FontFamily("Segoe MDL2 Assets"),
+            FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
             Foreground = isPrimary ? Brushes.Black : BrushTextPrimary,
             FontSize = size * 0.36,
             HorizontalAlignment = HorizontalAlignment.Center,
@@ -1990,13 +2017,22 @@ public partial class MainWindow
         if (gen != _panelGeneration) return;
         PanelContent.Children.Remove(loading);
 
-        // Quick jump + test buttons for WeChat & QQ
+        // Refined Apple/Fluent monochrome action pills with subtle brand indicator dots (ZERO garish solid neon blocks!)
         var quickChatRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
-        var wechatBtn = new Button { Content = "打开微信", Background = BrushWeChat, Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(0, 0, 8, 0) };
+
+        static StackPanel BuildDotLabel(Color dotColor, string text)
+        {
+            var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            sp.Children.Add(new Ellipse { Width = 7, Height = 7, Fill = Freeze(new SolidColorBrush(dotColor)), Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center });
+            sp.Children.Add(new TextBlock { Text = text, Foreground = BrushTextPrimary, FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+            return sp;
+        }
+
+        var wechatBtn = new Button { Content = BuildDotLabel(Color.FromRgb(7, 193, 96), "打开微信"), Padding = new Thickness(11, 6, 12, 6), Margin = new Thickness(0, 0, 8, 0) };
         wechatBtn.Click += (_, _) => MessageIslandService.FocusSourceApp(IslandMessageSource.WeChat);
-        var qqBtn = new Button { Content = "打开 QQ", Background = BrushQQ, Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(0, 0, 8, 0) };
+        var qqBtn = new Button { Content = BuildDotLabel(Color.FromRgb(18, 183, 245), "打开 QQ"), Padding = new Thickness(11, 6, 12, 6), Margin = new Thickness(0, 0, 8, 0) };
         qqBtn.Click += (_, _) => MessageIslandService.FocusSourceApp(IslandMessageSource.QQ);
-        var testWechatBtn = new Button { Content = "测试微信上岛", Padding = new Thickness(11, 6, 11, 6) };
+        var testWechatBtn = new Button { Content = "测试微信上岛", FontSize = 12, Padding = new Thickness(11, 6, 11, 6) };
         testWechatBtn.Click += (_, _) =>
         {
             ClosePanel();
@@ -2031,7 +2067,7 @@ public partial class MainWindow
         {
             PanelContent.Children.Add(CreateGlassCard(new TextBlock
             {
-                Text = "暂无新消息。收到微信、QQ 或系统通知时，灵动岛会自动以液态玻璃卡片弹出提醒。",
+                Text = "暂无新消息。收到微信、QQ 或系统通知时，灵动岛会自动弹出极简隐私胶囊。",
                 Foreground = BrushTextSecondary,
                 FontSize = 12.5,
                 TextWrapping = TextWrapping.Wrap
@@ -2053,20 +2089,27 @@ public partial class MainWindow
                 CornerRadius = new CornerRadius(9),
                 Background = msg.Source switch
                 {
-                    IslandMessageSource.WeChat => BrushWeChat,
-                    IslandMessageSource.QQ => BrushQQ,
-                    _ => BrushAccent
+                    IslandMessageSource.WeChat => Freeze(new SolidColorBrush(Color.FromArgb(42, 7, 193, 96))),
+                    IslandMessageSource.QQ => Freeze(new SolidColorBrush(Color.FromArgb(42, 18, 183, 245))),
+                    _ => Freeze(new SolidColorBrush(Color.FromArgb(26, 255, 255, 255)))
                 },
+                BorderBrush = msg.Source switch
+                {
+                    IslandMessageSource.WeChat => Freeze(new SolidColorBrush(Color.FromArgb(75, 7, 193, 96))),
+                    IslandMessageSource.QQ => Freeze(new SolidColorBrush(Color.FromArgb(75, 18, 183, 245))),
+                    _ => BrushCardBorder
+                },
+                BorderThickness = new Thickness(1),
                 VerticalAlignment = VerticalAlignment.Center
             };
             if (msg.Source == IslandMessageSource.WeChat)
-                badge.Child = new TextBlock { Text = "微", Foreground = Brushes.White, FontWeight = FontWeights.Bold, FontSize = 13, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                badge.Child = new TextBlock { Text = "微", Foreground = Freeze(new SolidColorBrush(Color.FromRgb(74, 222, 128))), FontWeight = FontWeights.SemiBold, FontSize = 12.5, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             else if (msg.Source == IslandMessageSource.QQ)
-                badge.Child = new TextBlock { Text = "QQ", Foreground = Brushes.White, FontWeight = FontWeights.Bold, FontSize = 11, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                badge.Child = new TextBlock { Text = "QQ", Foreground = Freeze(new SolidColorBrush(Color.FromRgb(56, 189, 248))), FontWeight = FontWeights.SemiBold, FontSize = 10.5, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             else if (msg.Icon != null)
                 badge.Child = new Image { Source = msg.Icon, Width = 18, Height = 18 };
             else
-                badge.Child = new TextBlock { Text = "通", Foreground = Brushes.White, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                badge.Child = new TextBlock { Text = "通", Foreground = BrushTextPrimary, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
 
             var textStack = new StackPanel { Margin = new Thickness(10, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
             textStack.Children.Add(new TextBlock { Text = $"{msg.Sender}  ·  {msg.AppName}", Foreground = BrushTextSecondary, FontSize = 11.5, TextTrimming = TextTrimming.CharacterEllipsis });
@@ -2630,10 +2673,10 @@ public partial class MainWindow
 
         var well = new Border
         {
-            Background = Freeze(new SolidColorBrush(Color.FromRgb(13, 15, 21))),
+            Background = Freeze(new SolidColorBrush(Color.FromArgb(18, 255, 255, 255))),
             BorderBrush = BrushCardBorder,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12),
+            CornerRadius = new CornerRadius(11),
             Padding = new Thickness(3),
             Margin = new Thickness(0, 0, 0, 12)
         };
@@ -2645,20 +2688,25 @@ public partial class MainWindow
             var pill = new Border
             {
                 Background = isSel ? BrushNavSelected : Brushes.Transparent,
-                CornerRadius = new CornerRadius(9),
-                Padding = new Thickness(0, 5.5, 0, 5.5),
+                BorderBrush = isSel ? BrushSegmentActiveBorder : Brushes.Transparent,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(6, 5, 6, 5),
                 Child = new TextBlock
                 {
                     Text = subLabel,
                     FontSize = 11.5,
                     FontWeight = isSel ? FontWeights.SemiBold : FontWeights.Normal,
-                    Foreground = isSel ? Brushes.White : BrushTextSecondary,
-                    HorizontalAlignment = HorizontalAlignment.Center
+                    Foreground = isSel ? BrushTextPrimary : BrushTextSecondary,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
                 }
             };
             var b = new Button
             {
                 Content = pill,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                VerticalContentAlignment = VerticalAlignment.Stretch,
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
                 Padding = new Thickness(0),
@@ -2698,12 +2746,12 @@ public partial class MainWindow
 
     private void LoadSettingsAppearanceSubTab()
     {
-        // Card 1: Theme & Liquid Glass
-        PanelContent.Children.Add(CreateSectionHeader("主题风格"));
+        // Card 1: Pure Black vs Win11 Fluent Acrylic (clean 2-mode switcher)
+        PanelContent.Children.Add(CreateSectionHeader("材质风格"));
         var glassStack = new StackPanel();
         var segWell = new Border
         {
-            Background = Freeze(new SolidColorBrush(Color.FromRgb(10, 11, 16))),
+            Background = Freeze(new SolidColorBrush(Color.FromArgb(190, 14, 15, 18))),
             BorderBrush = BrushCardBorder,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(11),
@@ -2711,14 +2759,13 @@ public partial class MainWindow
             Margin = new Thickness(0, 0, 0, 8)
         };
         var modeGrid = new Grid();
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 2; i++)
             modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         (GlassThemeMode Mode, string Label)[] modes =
         {
-            (GlassThemeMode.PureBlack, "纯黑灵动岛"),
-            (GlassThemeMode.LiquidGlass, "深邃液态玻璃"),
-            (GlassThemeMode.CrystalGlass, "亮透液态玻璃")
+            (GlassThemeMode.PureBlack, "纯黑深邃"),
+            (GlassThemeMode.Win11Acrylic, "Win11 毛玻璃")
         };
         var modeButtons = new List<(GlassThemeMode Mode, Button Btn)>();
         void SyncModeButtons()
@@ -2728,15 +2775,15 @@ public partial class MainWindow
                 bool sel = _config.Current.ThemeMode == m;
                 b.FontWeight = sel ? FontWeights.SemiBold : FontWeights.Normal;
                 b.Background = sel ? BrushNavSelected : Brushes.Transparent;
-                b.BorderBrush = sel ? BrushCardBorder : Brushes.Transparent;
-                b.Foreground = sel ? Brushes.White : BrushTextSecondary;
+                b.BorderBrush = sel ? BrushSegmentActiveBorder : Brushes.Transparent;
+                b.Foreground = sel ? BrushTextPrimary : BrushTextSecondary;
             }
         }
 
         for (int i = 0; i < modes.Length; i++)
         {
             var (mode, label) = modes[i];
-            var btn = new Button { Content = label, Height = 29, FontSize = 11.8, Margin = new Thickness(1, 0, 1, 0) };
+            var btn = new Button { Content = label, Height = 30, FontSize = 12, Margin = new Thickness(1, 0, 1, 0) };
             btn.Click += (_, _) =>
             {
                 if (_config.Current.ThemeMode == mode) return;
@@ -2753,12 +2800,15 @@ public partial class MainWindow
         segWell.Child = modeGrid;
         glassStack.Children.Add(segWell);
 
-        glassStack.Children.Add(CreateToggleRow("GPU 位移折射滤镜（自适应白底防发白）", () => _config.Current.EnableGlassRefraction, v =>
+        glassStack.Children.Add(new TextBlock
         {
-            _config.Current.EnableGlassRefraction = v;
-            _config.Save();
-            ApplyGlassThemeSettings();
-        }, "\uE790", Color.FromRgb(191, 90, 242)));
+            Text = "Win11 毛玻璃采用原生 Fluent 亚克力磨砂 + 微颗粒噪点纹理，会根据背后明暗画面自动护眼调色，白底网页上文字依然清晰。",
+            Foreground = BrushTextSecondary,
+            FontSize = 11,
+            LineHeight = 17,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(2, 2, 2, 0)
+        });
         PanelContent.Children.Add(CreateGlassCard(glassStack, new Thickness(13, 11, 13, 11)));
 
         // Card 2: Visibility & Ghost Mode
@@ -2964,14 +3014,30 @@ public partial class MainWindow
         aiStack.Children.Add(saveAiBtn);
         PanelContent.Children.Add(CreateGlassCard(aiStack, new Thickness(13, 11, 13, 11)));
 
-        // Card 3: Built-in L3 Desktop Control & External MCP Client
-        PanelContent.Children.Add(CreateSectionHeader("L3 控电脑与外部 MCP 工具"));
+        // Card 3: Built-in Codex-grade Desktop + Browser CDP & External MCP Client
+        PanelContent.Children.Add(CreateSectionHeader("Computer Use 连续控电脑 · 浏览器 · MCP"));
         var mcpStack = new StackPanel();
-        mcpStack.Children.Add(CreateToggleRow("内置 L3 视觉控电脑（看屏幕 + UIA + 键鼠）", () => _config.Current.EnableBuiltInL3Control, v =>
+        mcpStack.Children.Add(CreateToggleRow("内置 Codex 级控电脑 + 浏览器 CDP（30步连操）", () => _config.Current.EnableBuiltInL3Control, v =>
         {
             _config.Current.EnableBuiltInL3Control = v;
             _config.Save();
-        }, "\uE7F4", Color.FromRgb(167, 139, 250)));
+        }, "\uE7F4", Color.FromRgb(96, 165, 250)));
+
+        var launchAiBrowserRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 8) };
+        var launchBrowserBtn = new Button { Content = "启动 AI 专用浏览器 (保留登录态)", FontSize = 11, Padding = new Thickness(10, 4.5, 10, 4.5) };
+        launchBrowserBtn.Click += async (_, _) =>
+        {
+            launchBrowserBtn.IsEnabled = false;
+            try
+            {
+                var (ok, msg) = await _browserAuto.EnsureDebugBrowserRunningAsync(CancellationToken.None);
+                ShowPanelInlineToast(msg);
+            }
+            catch (Exception ex) { ShowPanelInlineToast($"启动失败：{ex.Message}"); }
+            finally { launchBrowserBtn.IsEnabled = true; }
+        };
+        launchAiBrowserRow.Children.Add(launchBrowserBtn);
+        mcpStack.Children.Add(launchAiBrowserRow);
 
         var statuses = _mcp.GetServerStatuses();
         if (statuses.Count == 0)

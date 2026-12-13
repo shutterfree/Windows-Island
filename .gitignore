@@ -1,0 +1,12 @@
+# Build output
+[Bb]in/
+[Oo]bj/
+publish*/
+
+# IDE and local user files
+.vs/
+*.user
+*.suo
+*.cache
+*.pdb
+*.log

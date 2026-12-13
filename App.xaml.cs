@@ -11,7 +11,12 @@ namespace Island;
 public partial class App : Application
 {
     private const string SingleInstanceMutexName = @"Local\WindowsIsland_SingleInstance_v2";
+    private const string WakeEventName = @"Local\WindowsIsland_WakeSignal_v2";
     private Mutex? _instanceMutex;
+    private EventWaitHandle? _wakeEvent;
+    private CancellationTokenSource? _wakeCts;
+
+    public static event Action? ExternalWakeRequested;
 
     public static HttpClient SharedHttp { get; } = CreateSharedHttpClient();
 
@@ -35,11 +40,38 @@ public partial class App : Application
         _instanceMutex = new Mutex(true, SingleInstanceMutexName, out bool createdNew);
         if (!createdNew)
         {
+            // Signal the already-running instance to summon/show itself immediately!
+            try
+            {
+                using var existingWake = EventWaitHandle.OpenExisting(WakeEventName);
+                existingWake.Set();
+            }
+            catch { }
+
             _instanceMutex.Dispose();
             _instanceMutex = null;
             Shutdown();
             return;
         }
+
+        try
+        {
+            _wakeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, WakeEventName);
+            _wakeCts = new CancellationTokenSource();
+            var token = _wakeCts.Token;
+            var evt = _wakeEvent;
+            _ = Task.Run(() =>
+            {
+                var handles = new WaitHandle[] { evt, token.WaitHandle };
+                while (!token.IsCancellationRequested)
+                {
+                    int idx = WaitHandle.WaitAny(handles);
+                    if (idx == 0) ExternalWakeRequested?.Invoke();
+                    else break;
+                }
+            });
+        }
+        catch { }
 
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
@@ -50,6 +82,12 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        try { _wakeCts?.Cancel(); } catch { }
+        try { _wakeEvent?.Dispose(); } catch { }
+        _wakeEvent = null;
+        _wakeCts?.Dispose();
+        _wakeCts = null;
+
         if (_instanceMutex != null)
         {
             try { _instanceMutex.ReleaseMutex(); } catch { }
