@@ -1,9 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -16,6 +18,17 @@ namespace Island.Services;
 
 public sealed record CapturedScreen(byte[] JpegBytes, BitmapImage Thumbnail, int Width, int Height);
 
+public sealed record WindowCaptureResult(
+    byte[] JpegBytes,
+    int OriginX,
+    int OriginY,
+    int PhysicalWidth,
+    int PhysicalHeight,
+    int EncodedWidth,
+    int EncodedHeight);
+
+public sealed record ElementOverlayBox(int Index, Rectangle ScreenRect);
+
 /// <summary>
 /// Fast screen capture helper for AI Vision ("看屏幕"):
 /// - Left-click: 1-step full active monitor capture (resized to <= 1536px JPEG for fast upload)
@@ -23,6 +36,213 @@ public sealed record CapturedScreen(byte[] JpegBytes, BitmapImage Thumbnail, int
 /// </summary>
 public static class ScreenVisionHelper
 {
+    private const uint PW_RENDERFULLCONTENT = 0x00000002;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
+    private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+
+    /// <summary>
+    /// Captures a specific window at high clarity (PrintWindow PW_RENDERFULLCONTENT first so
+    /// occluded windows still render cleanly, with CopyFromScreen fallback if blank),
+    /// optionally drawing crisp Set-of-Mark element index badges for accurate grounding.
+    /// </summary>
+    public static async Task<WindowCaptureResult?> CaptureWindowAsync(
+        IntPtr hwnd,
+        Window islandWindow,
+        IReadOnlyList<ElementOverlayBox>? overlays = null,
+        int maxDim = 1440)
+    {
+        if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out var rect))
+            return null;
+
+        int w = rect.Right - rect.Left;
+        int h = rect.Bottom - rect.Top;
+        if (w < 24 || h < 24) return null;
+
+        // Try PrintWindow first (doesn't even need to hide the island and works when occluded)
+        Bitmap? bmp = await Task.Run(() => CaptureViaPrintWindow(hwnd, w, h));
+
+        if (bmp == null || IsMostlyBlank(bmp))
+        {
+            bmp?.Dispose();
+            bmp = null;
+
+            // Fallback: temporarily hide island for 1 frame and copy the window rectangle from screen
+            var prevVis = await islandWindow.Dispatcher.InvokeAsync(() =>
+            {
+                var prev = islandWindow.Visibility;
+                islandWindow.Visibility = Visibility.Hidden;
+                return prev;
+            });
+            try
+            {
+                await Task.Delay(55);
+                bmp = await Task.Run(() => CaptureRawBitmap(rect.Left, rect.Top, w, h));
+            }
+            finally
+            {
+                await islandWindow.Dispatcher.InvokeAsync(() => islandWindow.Visibility = prevVis);
+            }
+        }
+
+        if (bmp == null) return null;
+
+        return await Task.Run(() =>
+        {
+            using (bmp)
+            {
+                if (overlays != null && overlays.Count > 0)
+                    DrawSetOfMarkBadges(bmp, rect.Left, rect.Top, overlays);
+
+                var (bytes, encW, encH) = EncodeJpegOnly(bmp, maxDim, 82L);
+                return new WindowCaptureResult(bytes, rect.Left, rect.Top, w, h, encW, encH);
+            }
+        });
+    }
+
+    private static Bitmap? CaptureViaPrintWindow(IntPtr hwnd, int width, int height)
+    {
+        try
+        {
+            var bmp = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+            using var g = Graphics.FromImage(bmp);
+            IntPtr hdc = g.GetHdc();
+            try
+            {
+                bool ok = PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT);
+                if (!ok)
+                {
+                    g.ReleaseHdc(hdc);
+                    bmp.Dispose();
+                    return null;
+                }
+            }
+            finally
+            {
+                try { g.ReleaseHdc(hdc); } catch { }
+            }
+            return bmp;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool IsMostlyBlank(Bitmap bmp)
+    {
+        try
+        {
+            int samples = 0, dark = 0;
+            int stepX = Math.Max(1, bmp.Width / 8);
+            int stepY = Math.Max(1, bmp.Height / 8);
+            for (int y = stepY; y < bmp.Height - 2; y += stepY)
+            {
+                for (int x = stepX; x < bmp.Width - 2; x += stepX)
+                {
+                    var c = bmp.GetPixel(x, y);
+                    samples++;
+                    if (c.R < 3 && c.G < 3 && c.B < 3) dark++;
+                }
+            }
+            return samples > 0 && dark == samples;
+        }
+        catch { return false; }
+    }
+
+    private static void DrawSetOfMarkBadges(Bitmap bmp, int originX, int originY, IReadOnlyList<ElementOverlayBox> overlays)
+    {
+        try
+        {
+            using var g = Graphics.FromImage(bmp);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            using var font = new Font("Segoe UI", 9.5f, System.Drawing.FontStyle.Bold, GraphicsUnit.Point);
+            using var boxPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(150, 99, 102, 241), 1.5f);
+            using var badgeBg = new SolidBrush(System.Drawing.Color.FromArgb(228, 17, 24, 39));
+            using var badgeBorder = new System.Drawing.Pen(System.Drawing.Color.FromArgb(230, 167, 139, 250), 1f);
+            using var textBrush = new SolidBrush(System.Drawing.Color.White);
+
+            var placedBadges = new List<Rectangle>(overlays.Count);
+
+            foreach (var item in overlays)
+            {
+                int rx = item.ScreenRect.Left - originX;
+                int ry = item.ScreenRect.Top - originY;
+                int rw = item.ScreenRect.Width;
+                int rh = item.ScreenRect.Height;
+                if (rx + rw < 0 || ry + rh < 0 || rx >= bmp.Width || ry >= bmp.Height) continue;
+
+                int clampedX = Math.Clamp(rx, 0, Math.Max(0, bmp.Width - 2));
+                int clampedY = Math.Clamp(ry, 0, Math.Max(0, bmp.Height - 2));
+                int clampedW = Math.Clamp(rw, 4, bmp.Width - clampedX);
+                int clampedH = Math.Clamp(rh, 4, bmp.Height - clampedY);
+                g.DrawRectangle(boxPen, clampedX, clampedY, clampedW, clampedH);
+
+                string label = item.Index.ToString();
+                var sz = g.MeasureString(label, font);
+                int bw = (int)Math.Ceiling(sz.Width) + 6;
+                int bh = (int)Math.Ceiling(sz.Height);
+                int bx = Math.Clamp(clampedX, 1, Math.Max(1, bmp.Width - bw - 1));
+                int by = Math.Clamp(clampedY - bh / 2, 1, Math.Max(1, bmp.Height - bh - 1));
+
+                var badgeRect = new Rectangle(bx, by, bw, bh);
+                // Avoid stacking badges directly on top of each other
+                bool overlaps = placedBadges.Any(p => p.IntersectsWith(badgeRect));
+                if (overlaps)
+                {
+                    int altY = Math.Clamp(clampedY + 2, 1, Math.Max(1, bmp.Height - bh - 1));
+                    badgeRect = new Rectangle(bx, altY, bw, bh);
+                }
+                placedBadges.Add(badgeRect);
+
+                g.FillRectangle(badgeBg, badgeRect);
+                g.DrawRectangle(badgeBorder, badgeRect);
+                g.DrawString(label, font, textBrush, badgeRect.X + 3, badgeRect.Y);
+            }
+        }
+        catch { }
+    }
+
+    private static (byte[] Bytes, int Width, int Height) EncodeJpegOnly(Bitmap source, int maxDim, long quality)
+    {
+        Bitmap toEncode = source;
+        bool disposeEncoded = false;
+
+        if (source.Width > maxDim || source.Height > maxDim)
+        {
+            double scale = Math.Min((double)maxDim / source.Width, (double)maxDim / source.Height);
+            int nw = Math.Max(1, (int)Math.Round(source.Width * scale));
+            int nh = Math.Max(1, (int)Math.Round(source.Height * scale));
+            toEncode = new Bitmap(nw, nh, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+            using var g = Graphics.FromImage(toEncode);
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.DrawImage(source, 0, 0, nw, nh);
+            disposeEncoded = true;
+        }
+
+        try
+        {
+            using var ms = new MemoryStream();
+            var jpgCodec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+            using var encParams = new EncoderParameters(1);
+            encParams.Param[0] = new EncoderParameter(Encoder.Quality, quality);
+            toEncode.Save(ms, jpgCodec, encParams);
+            return (ms.ToArray(), toEncode.Width, toEncode.Height);
+        }
+        finally
+        {
+            if (disposeEncoded) toEncode.Dispose();
+        }
+    }
+
     public static async Task<CapturedScreen?> CaptureMonitorAsync(Window islandWindow)
     {
         var prevVis = islandWindow.Visibility;

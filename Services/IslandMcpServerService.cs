@@ -26,6 +26,7 @@ public sealed class IslandMcpServerService : IDisposable
     public string? LastError { get; private set; }
 
     private readonly Func<string, JsonElement, Task<(string Text, bool IsError)>> _toolHandler;
+    private readonly Func<JsonElement, CancellationToken, Task<(string Decision, string Reason)>>? _approvalHandler;
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     private volatile bool _disposed;
@@ -34,7 +35,11 @@ public sealed class IslandMcpServerService : IDisposable
     {
         new("island_notify",
             "在 Windows 灵动岛顶部弹出一条精致胶囊提醒（适合任务完成、编译成功、报错提醒等）。",
-            """{"type":"object","properties":{"title":{"type":"string","description":"主标题（简洁，如 任务已完成）"},"subtitle":{"type":"string","description":"副标题详情"},"accent":{"type":"string","enum":["blue","green","amber","red","purple"],"description":"强调色，默认 blue"},"duration_sec":{"type":"number","description":"停留秒数（2-10，默认 3.5）"}},"required":["title"]}"""),
+            """{"type":"object","properties":{"title":{"type":"string","description":"主标题（简洁，如 任务已完成）"},"subtitle":{"type":"string","description":"副标题详情"},"accent":{"type":"string","enum":["blue","green","amber","red","purple"],"description":"强调色，默认 blue"},"duration_sec":{"type":"number","description":"停留秒数（2-10，默认 3.5）"},"silent_if_foreground":{"type":"boolean","description":"若来源应用当前已在前台，是否静默跳过弹窗"},"source_app":{"type":"string","description":"来源进程名提示（如 Antigravity）"}},"required":["title"]}"""),
+
+        new("island_request_approval",
+            "在 Windows 灵动岛顶部弹出交互式权限确认胶囊（允许/拒绝），阻塞等待用户点击决策并返回结果。",
+            """{"type":"object","properties":{"title":{"type":"string","description":"审批标题"},"detail":{"type":"string","description":"待确认的命令或操作详情"},"source":{"type":"string","description":"来源应用名，如 Antigravity"},"timeout_sec":{"type":"number","description":"等待秒数（10-60，默认 45）"}},"required":["title","detail"]}"""),
 
         new("island_live_activity",
             "在 Windows 灵动岛顶部开启、更新或关闭「实时活动胶囊」（适合长任务实时进度展示）。",
@@ -58,12 +63,16 @@ public sealed class IslandMcpServerService : IDisposable
 
         new("island_set_theme",
             "切换 Windows 灵动岛的外观主题。",
-            """{"type":"object","properties":{"theme":{"type":"string","enum":["PureBlack","LiquidGlass","CrystalGlass"],"description":"PureBlack=纯黑灵动岛, LiquidGlass=深邃液态玻璃, CrystalGlass=亮透液态玻璃"}},"required":["theme"]}""")
+            """{"type":"object","properties":{"theme":{"type":"string","enum":["PureBlack","Win11Acrylic"],"description":"PureBlack=纯黑深邃, Win11Acrylic=Win11 亚克力毛玻璃"}},"required":["theme"]}""")
     };
 
-    public IslandMcpServerService(Func<string, JsonElement, Task<(string Text, bool IsError)>> toolHandler, int port = DefaultPort)
+    public IslandMcpServerService(
+        Func<string, JsonElement, Task<(string Text, bool IsError)>> toolHandler,
+        Func<JsonElement, CancellationToken, Task<(string Decision, string Reason)>>? approvalHandler = null,
+        int port = DefaultPort)
     {
         _toolHandler = toolHandler;
+        _approvalHandler = approvalHandler;
         Port = port;
     }
 
@@ -131,7 +140,31 @@ public sealed class IslandMcpServerService : IDisposable
 
             if (path == "/health")
             {
-                await WriteHttpResponseAsync(stream, 200, "OK", """{"status":"ok","server":"windows-island","mcp":"/mcp"}""");
+                await WriteHttpResponseAsync(stream, 200, "OK", """{"status":"ok","server":"windows-island","mcp":"/mcp","approval":"/api/approval"}""");
+                return;
+            }
+
+            if (string.Equals(path, "/api/approval", StringComparison.OrdinalIgnoreCase) && req.Method == "POST")
+            {
+                if (_approvalHandler == null)
+                {
+                    await WriteHttpResponseAsync(stream, 200, "OK", """{"decision":"fallback","reason":"approval handler unavailable"}""");
+                    return;
+                }
+                client.ReceiveTimeout = 65000;
+                client.SendTimeout = 65000;
+                try
+                {
+                    using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(req.Body) ? "{}" : req.Body);
+                    var (decision, reason) = await _approvalHandler(doc.RootElement.Clone(), token);
+                    string respJson = JsonSerializer.Serialize(new { decision, reason });
+                    await WriteHttpResponseAsync(stream, 200, "OK", respJson);
+                }
+                catch (Exception ex)
+                {
+                    string errJson = JsonSerializer.Serialize(new { decision = "fallback", reason = ex.Message });
+                    await WriteHttpResponseAsync(stream, 200, "OK", errJson);
+                }
                 return;
             }
 

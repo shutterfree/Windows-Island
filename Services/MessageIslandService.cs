@@ -102,6 +102,9 @@ public sealed class MessageIslandService : IDisposable
     private int _lastBadgeCount = -1;
     private bool _assistEnabled = true;
     private bool _interruptEnabled = true;
+    private bool _foregroundSilenceEnabled = true;
+    private bool _suppressAntigravityDuplicateToast = true;
+    private DateTime _mcpAntigravitySuppressUntilUtc = DateTime.MinValue;
     private bool _disposed;
 
     public event Action<IslandMessage>? MessageArrived;
@@ -110,6 +113,33 @@ public sealed class MessageIslandService : IDisposable
     public bool IsListenerAttached => _listenerAttached;
     public uint ShellHookMessageId => _shellHookMessageId;
     public bool InterruptEnabled { get => _interruptEnabled; set => _interruptEnabled = value; }
+    public bool ForegroundSilenceEnabled { get => _foregroundSilenceEnabled; set => _foregroundSilenceEnabled = value; }
+    public bool SuppressAntigravityDuplicateToast { get => _suppressAntigravityDuplicateToast; set => _suppressAntigravityDuplicateToast = value; }
+
+    public void MarkMcpActivity(string sourceHint = "antigravity", double suppressSeconds = 18.0)
+    {
+        if (sourceHint.Contains("antigravity", StringComparison.OrdinalIgnoreCase))
+            _mcpAntigravitySuppressUntilUtc = DateTime.UtcNow.AddSeconds(Math.Clamp(suppressSeconds, 4.0, 60.0));
+    }
+
+    private static bool IsAntigravityToast(IslandMessage msg)
+    {
+        return msg.AppName.Contains("Antigravity", StringComparison.OrdinalIgnoreCase) ||
+               msg.Sender.Contains("Antigravity", StringComparison.OrdinalIgnoreCase) ||
+               msg.AppName.Contains("反重力", StringComparison.OrdinalIgnoreCase) ||
+               msg.Sender.Contains("反重力", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private bool IsSourceInForeground(IslandMessageSource source)
+    {
+        if (!_foregroundSilenceEnabled) return false;
+        return source switch
+        {
+            IslandMessageSource.WeChat => SystemMonitorService.IsProcessInForeground("Weixin", "WeChat"),
+            IslandMessageSource.QQ => SystemMonitorService.IsProcessInForeground("QQ", "TIM"),
+            _ => false
+        };
+    }
 
     public bool AssistEnabled
     {
@@ -152,7 +182,7 @@ public sealed class MessageIslandService : IDisposable
             // Only treat HSHELL_FLASH (or non-foreground redraw with unread count) as incoming message
             if (code == HSHELL_FLASH)
             {
-                if (IsSuppressedByRecentToast(source.Value)) return;
+                if (IsSuppressedByRecentToast(source.Value) || IsSourceInForeground(source.Value)) return;
                 var titleSb = new StringBuilder(256);
                 GetWindowText(lParam, titleSb, titleSb.Capacity);
                 string t = titleSb.ToString().Trim();
@@ -356,6 +386,23 @@ public sealed class MessageIslandService : IDisposable
                     if (msg == null) continue;
                     if (msg.Source is IslandMessageSource.WeChat or IslandMessageSource.QQ)
                         _lastPrimaryToastUtc[msg.Source] = DateTime.UtcNow;
+
+                    // Dedupe duplicate Antigravity Windows Toast when MCP bridge already owns it
+                    if (IsAntigravityToast(msg) &&
+                        (_suppressAntigravityDuplicateToast || DateTime.UtcNow < _mcpAntigravitySuppressUntilUtc))
+                    {
+                        RecordOnly(msg);
+                        continue;
+                    }
+
+                    // Foreground silence: if user is already chatting in WeChat/QQ or staring at Antigravity, do not interrupt!
+                    if (IsSourceInForeground(msg.Source) ||
+                        (_foregroundSilenceEnabled && IsAntigravityToast(msg) && SystemMonitorService.IsProcessInForeground("Antigravity")))
+                    {
+                        RecordOnly(msg);
+                        continue;
+                    }
+
                     RecordAndEmit(msg);
                 }
             }
@@ -924,13 +971,18 @@ public sealed class MessageIslandService : IDisposable
         return result;
     }
 
-    private void RecordAndEmit(IslandMessage msg)
+    private void RecordOnly(IslandMessage msg)
     {
         lock (_historyLock)
         {
             _recentMessages.Insert(0, msg);
             if (_recentMessages.Count > 25) _recentMessages.RemoveAt(_recentMessages.Count - 1);
         }
+    }
+
+    private void RecordAndEmit(IslandMessage msg)
+    {
+        RecordOnly(msg);
         MessageArrived?.Invoke(msg);
     }
 

@@ -17,12 +17,14 @@ namespace Island.Services;
 
 public sealed record ActiveAppItem(string Name, string Path, IntPtr Hwnd, ImageSource? Icon);
 public sealed record InstalledAppItem(string Name, string Path);
+public sealed record PlaybackDeviceItem(string Id, string Name, string FullName, bool IsDefault);
 
 public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
 {
     private const int GWL_EXSTYLE = -20;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
     private const uint GW_OWNER = 4;
+    private const int SW_SHOW = 5;
     private const int SW_RESTORE = 9;
     private const uint SHERB_NOCONFIRMATION = 0x00000001;
 
@@ -41,6 +43,7 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
@@ -48,8 +51,11 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
     [DllImport("user32.dll")] private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("shell32.dll")] private static extern int SHQueryUserNotificationState(out QUERY_USER_NOTIFICATION_STATE pquns);
     [DllImport("shell32.dll")] private static extern int SHEmptyRecycleBin(IntPtr hwnd, string? pszRootPath, uint dwFlags);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
@@ -71,6 +77,105 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
         {
             CloseHandle(hProc);
         }
+    }
+
+    public static string GetForegroundProcessName()
+    {
+        try
+        {
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return "";
+            GetWindowThreadProcessId(fg, out uint pid);
+            if (pid == 0) return "";
+            string path = TryGetProcessPathFast(pid);
+            if (!string.IsNullOrEmpty(path))
+                return Path.GetFileNameWithoutExtension(path);
+            using var p = Process.GetProcessById((int)pid);
+            return p.ProcessName;
+        }
+        catch { return ""; }
+    }
+
+    public static bool IsProcessInForeground(params string[] processNames)
+    {
+        if (processNames == null || processNames.Length == 0) return false;
+        string fgName = GetForegroundProcessName();
+        if (string.IsNullOrEmpty(fgName)) return false;
+        foreach (string candidate in processNames)
+        {
+            if (fgName.Equals(candidate, StringComparison.OrdinalIgnoreCase) ||
+                fgName.Contains(candidate, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static readonly string[] ScreenshotProcessNames =
+    {
+        "ScreenClippingHost", "SnippingTool", "ScreenSketch", "Snipaste", "PixPin",
+        "ShareX", "FSCapture", "PicPick", "Greenshot", "Lightshot", "Flameshot", "Shottr"
+    };
+
+    private static readonly string[] ScreenshotClassKeywords =
+    {
+        "Snapshot", "ScreenShot", "Screenshot", "WXCapture", "ScreenClip",
+        "CaptureOverlay", "Snip", "QQScreen", "WeChatScreen", "ScreenCapture"
+    };
+
+    /// <summary>
+    /// Detects whether a screenshot/screen-clipping overlay (Win+Shift+S, WeChat Alt+A, QQ Ctrl+Alt+A, Snipaste, PixPin, etc.)
+    /// currently owns foreground focus so the Island avoids collapsing or hiding itself right as the user takes a screenshot.
+    /// </summary>
+    public static bool IsScreenshotToolForeground()
+    {
+        try
+        {
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return false;
+
+            string fgProc = GetForegroundProcessName();
+            foreach (string sp in ScreenshotProcessNames)
+            {
+                if (fgProc.Equals(sp, StringComparison.OrdinalIgnoreCase) ||
+                    fgProc.Contains(sp, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            var clsSb = new StringBuilder(128);
+            if (GetClassName(fg, clsSb, clsSb.Capacity) > 0)
+            {
+                string cls = clsSb.ToString();
+                foreach (string kw in ScreenshotClassKeywords)
+                {
+                    if (cls.Contains(kw, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+
+            // WeChat / QQ screenshot overlays are fullscreen windows owned by Weixin/WeChat/QQ/WeChatAppEx
+            if (fgProc.Contains("Weixin", StringComparison.OrdinalIgnoreCase) ||
+                fgProc.Contains("WeChat", StringComparison.OrdinalIgnoreCase) ||
+                fgProc.Equals("QQ", StringComparison.OrdinalIgnoreCase) ||
+                fgProc.Equals("TIM", StringComparison.OrdinalIgnoreCase))
+            {
+                if (GetWindowRect(fg, out RECT wr))
+                {
+                    IntPtr hMon = MonitorFromWindow(fg, 2);
+                    var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+                    if (hMon != IntPtr.Zero && GetMonitorInfo(hMon, ref mi))
+                    {
+                        int mw = Math.Max(1, mi.rcMonitor.Right - mi.rcMonitor.Left);
+                        int mh = Math.Max(1, mi.rcMonitor.Bottom - mi.rcMonitor.Top);
+                        int ww = wr.Right - wr.Left;
+                        int wh = wr.Bottom - wr.Top;
+                        if (ww >= mw - 4 && wh >= mh - 4)
+                            return true;
+                    }
+                }
+            }
+        }
+        catch { }
+        return false;
     }
 
     private readonly IconCacheService _iconCache;
@@ -378,15 +483,40 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
         if (hwnd == IntPtr.Zero) return;
         try
         {
+            if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-            SetForegroundWindow(hwnd);
+
+            IntPtr fg = GetForegroundWindow();
+            uint curTid = GetCurrentThreadId();
+            uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out _) : 0;
+            uint targetTid = GetWindowThreadProcessId(hwnd, out _);
+            bool attachedFg = fgTid != 0 && fgTid != curTid && AttachThreadInput(curTid, fgTid, true);
+            bool attachedTarget = targetTid != 0 && targetTid != curTid && targetTid != fgTid && AttachThreadInput(curTid, targetTid, true);
+            try
+            {
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+            }
+            finally
+            {
+                if (attachedTarget) AttachThreadInput(curTid, targetTid, false);
+                if (attachedFg) AttachThreadInput(curTid, fgTid, false);
+            }
         }
         catch { }
     }
 
+    private static readonly string[] IgnoredHelperWindowClasses =
+    {
+        "IME", "MSCTFIME", "TrayIcon", "MessageWindow", "Hotplug", "DisplayICC",
+        "Chrome_SystemMessageWindow", "Tooltip", "Shadow"
+    };
+
     public static bool FocusProcessMainWindow(params string[] processNames)
     {
-        string? fallbackExePath = null;
+        var pids = new HashSet<uint>();
+        IntPtr firstVisibleMain = IntPtr.Zero;
+
         foreach (string name in processNames)
         {
             var procs = Process.GetProcessesByName(name);
@@ -394,16 +524,9 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
             {
                 foreach (var p in procs)
                 {
-                    if (p.MainWindowHandle != IntPtr.Zero)
-                    {
-                        ActivateWindow(p.MainWindowHandle);
-                        return true;
-                    }
-                    if (string.IsNullOrEmpty(fallbackExePath))
-                    {
-                        string path = TryGetProcessPathFast((uint)p.Id);
-                        if (!string.IsNullOrEmpty(path)) fallbackExePath = path;
-                    }
+                    pids.Add((uint)p.Id);
+                    if (firstVisibleMain == IntPtr.Zero && p.MainWindowHandle != IntPtr.Zero && IsWindowVisible(p.MainWindowHandle))
+                        firstVisibleMain = p.MainWindowHandle;
                 }
             }
             catch { }
@@ -413,18 +536,143 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
             }
         }
 
-        // WeChat 4.0 (Weixin.exe) and QQ NT hide in the system tray with MainWindowHandle == 0.
-        // Re-launching their single-instance executable cleanly wakes and focuses the main window.
-        if (!string.IsNullOrEmpty(fallbackExePath) && File.Exists(fallbackExePath))
+        if (pids.Count == 0)
+            return false;
+
+        // Enumerate ALL top-level windows (including tray-hidden WS_VISIBLE == 0 windows!)
+        // so WeChat 4.0 (Qt51514QWindowIcon, title "微信") & QQ NT wake their existing logged-in window
+        // directly instead of spawning a second Weixin.exe login instance!
+        IntPtr bestHwnd = IntPtr.Zero;
+        int bestScore = int.MinValue;
+
+        EnumWindows((h, _) =>
         {
-            try
+            GetWindowThreadProcessId(h, out uint pid);
+            if (!pids.Contains(pid)) return true;
+
+            var clsSb = new StringBuilder(128);
+            GetClassName(h, clsSb, clsSb.Capacity);
+            string cls = clsSb.ToString();
+            foreach (string ignored in IgnoredHelperWindowClasses)
             {
-                Process.Start(new ProcessStartInfo(fallbackExePath) { UseShellExecute = true });
-                return true;
+                if (cls.Contains(ignored, StringComparison.OrdinalIgnoreCase))
+                    return true;
             }
-            catch { }
+
+            var txtSb = new StringBuilder(128);
+            GetWindowText(h, txtSb, txtSb.Capacity);
+            string title = txtSb.ToString().Trim();
+
+            if (!GetWindowRect(h, out RECT rect)) return true;
+            int w = rect.Right - rect.Left;
+            int ht = rect.Bottom - rect.Top;
+            if (w < 120 || ht < 80) return true;
+
+            int score = 0;
+            if (cls.Equals("WeChatMainWndForPC", StringComparison.OrdinalIgnoreCase)) score += 1000;
+            if (title.Equals("微信", StringComparison.Ordinal) ||
+                title.Equals("WeChat", StringComparison.OrdinalIgnoreCase) ||
+                title.Equals("QQ", StringComparison.OrdinalIgnoreCase) ||
+                title.Equals("TIM", StringComparison.OrdinalIgnoreCase))
+                score += 600;
+            else if (title.Equals("Weixin", StringComparison.OrdinalIgnoreCase))
+                score += 100; // Lower priority than the real "微信" main chat window
+            else if (!string.IsNullOrEmpty(title))
+                score += 180;
+
+            if (cls.StartsWith("Qt5", StringComparison.OrdinalIgnoreCase) ||
+                cls.StartsWith("Qt6", StringComparison.OrdinalIgnoreCase) ||
+                cls.StartsWith("mmui", StringComparison.OrdinalIgnoreCase) ||
+                cls.StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase))
+                score += 150;
+
+            if (IsWindowVisible(h)) score += 120;
+            if (w >= 360 && ht >= 260) score += 200;
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestHwnd = h;
+            }
+            return true;
+        }, IntPtr.Zero);
+
+        IntPtr target = bestHwnd != IntPtr.Zero ? bestHwnd : firstVisibleMain;
+        if (target != IntPtr.Zero)
+        {
+            ActivateWindow(target);
+            return true;
         }
         return false;
+    }
+
+    [ComImport, Guid("294935CE-F637-4E7C-A41B-AB255460B862")]
+    private class PolicyConfigVistaClient { }
+
+    [ComImport, Guid("568b9108-44bf-40b4-9006-86afe5b5a620"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPolicyConfigVista
+    {
+        int GetMixFormat(string pszDeviceName, IntPtr ppFormat);
+        int GetDeviceFormat(string pszDeviceName, int bDefault, IntPtr ppFormat);
+        int SetDeviceFormat(string pszDeviceName, IntPtr pEndpointFormat, IntPtr mixFormat);
+        int GetProcessingPeriod(string pszDeviceName, int bDefault, IntPtr pmftDefaultPeriod, IntPtr pmftMinimumPeriod);
+        int SetProcessingPeriod(string pszDeviceName, IntPtr pmftPeriod);
+        int GetShareMode(string pszDeviceName, IntPtr pMode);
+        int SetShareMode(string pszDeviceName, IntPtr mode);
+        int GetPropertyValue(string pszDeviceName, IntPtr key, IntPtr pv);
+        int SetPropertyValue(string pszDeviceName, IntPtr key, IntPtr pv);
+        int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string wszDeviceId, int role);
+        int SetEndpointVisibility(string pszDeviceName, int bVisible);
+    }
+
+    public static List<PlaybackDeviceItem> GetActivePlaybackDevices(int max = 4)
+    {
+        var result = new List<PlaybackDeviceItem>();
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            string defaultId = "";
+            try
+            {
+                using var def = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                defaultId = def?.ID ?? "";
+            }
+            catch { }
+
+            var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+            if (devices == null) return result;
+            foreach (var d in devices)
+            {
+                try
+                {
+                    string full = d.FriendlyName ?? "音频设备";
+                    string name = !string.IsNullOrWhiteSpace(d.DeviceFriendlyName) ? d.DeviceFriendlyName : full;
+                    result.Add(new PlaybackDeviceItem(d.ID, name, full, string.Equals(d.ID, defaultId, StringComparison.OrdinalIgnoreCase)));
+                    if (result.Count >= max) break;
+                }
+                catch { }
+                finally
+                {
+                    try { d.Dispose(); } catch { }
+                }
+            }
+        }
+        catch { }
+        return result;
+    }
+
+    public static bool SetDefaultPlaybackDevice(string deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId)) return false;
+        try
+        {
+            var policy = (IPolicyConfigVista)new PolicyConfigVistaClient();
+            policy.SetDefaultEndpoint(deviceId, 0); // eConsole
+            policy.SetDefaultEndpoint(deviceId, 1); // eMultimedia
+            policy.SetDefaultEndpoint(deviceId, 2); // eCommunications
+            return true;
+        }
+        catch { return false; }
     }
 
     public static bool EmptyRecycleBin() => SHEmptyRecycleBin(IntPtr.Zero, null, SHERB_NOCONFIRMATION) == 0;

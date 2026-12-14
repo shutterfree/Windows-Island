@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
 
@@ -8,9 +10,19 @@ namespace Island.Services;
 
 public enum GlassThemeMode
 {
-    PureBlack,
-    LiquidGlass,
-    CrystalGlass
+    PureBlack = 0,
+    Win11Acrylic = 1
+}
+
+public sealed class EmailAccountConfig
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
+    public string Provider { get; set; } = "QQ"; // QQ | Gmail | 163 | Outlook | Custom
+    public string Email { get; set; } = "";
+    public string ImapHost { get; set; } = "imap.qq.com";
+    public int ImapPort { get; set; } = 993;
+    public string ProtectedPasswordBase64 { get; set; } = "";
+    public bool Enabled { get; set; } = true;
 }
 
 public sealed class IslandConfig
@@ -22,10 +34,17 @@ public sealed class IslandConfig
     public double DisplacementScale { get; set; } = 43.0;
     public double BrightnessBoost { get; set; } = 1.12;
     public string CustomLocation { get; set; } = "北京";
+    public bool WeatherAutoLocateByIp { get; set; } = true;
     public bool FullScreenHide { get; set; } = true;
     public bool NotificationInterrupt { get; set; } = true;
     public bool WeChatQQAssistEnabled { get; set; } = true;
+    public bool ForegroundSilenceEnabled { get; set; } = true;
+    public bool SuppressAntigravityDuplicateToast { get; set; } = true;
     public bool HardwareAlertsEnabled { get; set; } = true;
+    public bool PrivacyIndicatorEnabled { get; set; } = true;
+    public bool SmartClipboardEnabled { get; set; } = true;
+    public bool DownloadMonitorEnabled { get; set; } = true;
+    public bool MailAutoCopyOtp { get; set; } = true;
     public bool AutoHideEnabled { get; set; } = true;
     public bool HideFromCapture { get; set; } = false;
     public bool ClipboardHistory { get; set; } = false;
@@ -37,6 +56,7 @@ public sealed class IslandConfig
     public string AiModel { get; set; } = "gpt-4o-mini";
     public bool EnableBuiltInL3Control { get; set; } = true;
     public bool EnableMcpServer { get; set; } = true;
+    public List<EmailAccountConfig> MailAccounts { get; set; } = new();
     public Dictionary<string, int> AppLaunchCounts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
@@ -70,10 +90,17 @@ public sealed class ConfigService
                 {
                     Current = loaded;
                     Current.AppLaunchCounts ??= new(StringComparer.OrdinalIgnoreCase);
+                    Current.MailAccounts ??= new();
                     if (Current.StyleVersion < 2)
                     {
                         Current.StyleVersion = 2;
                         Current.ThemeMode = GlassThemeMode.PureBlack;
+                        Save();
+                    }
+                    // Coerce any legacy CrystalGlass (2) value cleanly to Win11Acrylic (1)
+                    if (!Enum.IsDefined(typeof(GlassThemeMode), Current.ThemeMode))
+                    {
+                        Current.ThemeMode = GlassThemeMode.Win11Acrylic;
                         Save();
                     }
                     return;
@@ -163,5 +190,77 @@ public sealed class ConfigService
             return CheckStartup() == enable;
         }
         catch { return false; }
+    }
+
+    // Zero-dependency Windows DPAPI (CurrentUser scope) for encrypting IMAP auth codes on disk
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DATA_BLOB { public int cbData; public IntPtr pbData; }
+
+    [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool CryptProtectData(ref DATA_BLOB pDataIn, string? szDataDescr, IntPtr pOptionalEntropy, IntPtr pvReserved, IntPtr pPromptStruct, int dwFlags, out DATA_BLOB pDataOut);
+
+    [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool CryptUnprotectData(ref DATA_BLOB pDataIn, IntPtr ppszDataDescr, IntPtr pOptionalEntropy, IntPtr pvReserved, IntPtr pPromptStruct, int dwFlags, out DATA_BLOB pDataOut);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    public static string ProtectSecret(string plainText)
+    {
+        if (string.IsNullOrEmpty(plainText)) return "";
+        byte[] raw = Encoding.UTF8.GetBytes(plainText);
+        var inBlob = new DATA_BLOB { cbData = raw.Length, pbData = Marshal.AllocHGlobal(raw.Length) };
+        try
+        {
+            Marshal.Copy(raw, 0, inBlob.pbData, raw.Length);
+            if (!CryptProtectData(ref inBlob, "WindowsIslandSecret", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, out var outBlob))
+                return "";
+            try
+            {
+                byte[] encrypted = new byte[outBlob.cbData];
+                Marshal.Copy(outBlob.pbData, encrypted, 0, outBlob.cbData);
+                return Convert.ToBase64String(encrypted);
+            }
+            finally
+            {
+                if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
+            }
+        }
+        catch { return ""; }
+        finally
+        {
+            if (inBlob.pbData != IntPtr.Zero) Marshal.FreeHGlobal(inBlob.pbData);
+        }
+    }
+
+    public static string UnprotectSecret(string protectedBase64)
+    {
+        if (string.IsNullOrWhiteSpace(protectedBase64)) return "";
+        try
+        {
+            byte[] enc = Convert.FromBase64String(protectedBase64);
+            var inBlob = new DATA_BLOB { cbData = enc.Length, pbData = Marshal.AllocHGlobal(enc.Length) };
+            try
+            {
+                Marshal.Copy(enc, 0, inBlob.pbData, enc.Length);
+                if (!CryptUnprotectData(ref inBlob, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, out var outBlob))
+                    return "";
+                try
+                {
+                    byte[] plain = new byte[outBlob.cbData];
+                    Marshal.Copy(outBlob.pbData, plain, 0, outBlob.cbData);
+                    return Encoding.UTF8.GetString(plain);
+                }
+                finally
+                {
+                    if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
+                }
+            }
+            finally
+            {
+                if (inBlob.pbData != IntPtr.Zero) Marshal.FreeHGlobal(inBlob.pbData);
+            }
+        }
+        catch { return ""; }
     }
 }

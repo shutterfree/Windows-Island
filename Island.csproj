@@ -2,6 +2,11 @@
 	<PropertyGroup>
 		<OutputType>WinExe</OutputType>
 		<TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+		<Version>4.1.0</Version>
+		<AssemblyVersion>4.1.0.0</AssemblyVersion>
+		<FileVersion>4.1.0.0</FileVersion>
+		<Product>Windows Island</Product>
+		<Description>Native Windows Dynamic Island</Description>
 		<ApplicationIcon>favicon.ico</ApplicationIcon>
 		<Nullable>enable</Nullable>
 		<UseWPF>true</UseWPF>
@@ -11,7 +16,7 @@
 	</PropertyGroup>
 	<ItemGroup>
       <EmbeddedResource Include="ThirdPartyNotices.txt" />
-	  <PackageReference Include="AudioSwitcher.AudioApi.CoreAudio" Version="3.0.3" />
+	  <PackageReference Include="MailKit" Version="5.1.0" />
 	  <PackageReference Include="NAudio" Version="2.2.0" />
 	  <PackageReference Include="System.Management" Version="10.0.14" />
 	</ItemGroup>

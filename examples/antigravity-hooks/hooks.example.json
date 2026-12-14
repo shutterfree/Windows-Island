@@ -1,0 +1,56 @@
+{
+  "windows-island-approval": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node <YOUR_HOOKS_DIR>/auto_guard_hook.js",
+            "timeout": 52
+          }
+        ]
+      }
+    ]
+  },
+  "windows-island-bridge": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "ask_question|run_command|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node <YOUR_HOOKS_DIR>/island_bridge_hook.js",
+            "timeout": 4
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node <YOUR_HOOKS_DIR>/island_bridge_hook.js",
+            "timeout": 4
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node <YOUR_HOOKS_DIR>/island_bridge_hook.js",
+            "timeout": 4
+          }
+        ]
+      }
+    ]
+  }
+}

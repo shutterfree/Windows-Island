@@ -49,6 +49,9 @@ public sealed class BackdropCaptureService : IDisposable
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
 
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmFlush();
+
     [DllImport("user32.dll")]
     private static extern IntPtr GetDC(IntPtr hWnd);
 
@@ -87,11 +90,13 @@ public sealed class BackdropCaptureService : IDisposable
     private byte[]? _workBufA;
     private byte[]? _workBufB;
     private WriteableBitmap? _targetBitmap;
-    private bool _excludedFromCapture;
+    private volatile bool _excludedFromCapture;
+    private volatile bool _exclusionApiSupported = true;
     private int _captureInFlight;
     private volatile bool _disposed;
 
-    public bool IsExclusionSupported => _excludedFromCapture;
+    public bool IsExclusionSupported => _exclusionApiSupported;
+    public bool IsExcludedFromCapture => _excludedFromCapture;
     public WriteableBitmap? Bitmap => _targetBitmap;
     public double LastBackdropLuminance { get; private set; } = 0.25;
 
@@ -103,11 +108,13 @@ public sealed class BackdropCaptureService : IDisposable
         try
         {
             bool ok = SetWindowDisplayAffinity(hwnd, exclude ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+            if (exclude) _exclusionApiSupported = ok;
             _excludedFromCapture = exclude && ok;
             return ok;
         }
         catch
         {
+            if (exclude) _exclusionApiSupported = false;
             _excludedFromCapture = false;
             return false;
         }
@@ -118,22 +125,26 @@ public sealed class BackdropCaptureService : IDisposable
     /// <summary>
     /// Captures, downsamples (0.5x logical), blurs (3-pass Gaussian ~sigma 6.53), and measures
     /// perceived luminance of the active pill region completely off the UI thread.
-    /// Returns null if a capture is already running or skipped.
+    /// When transientExcludeHwnd is non-zero (user disabled HideFromCapture so screenshots work),
+    /// briefly applies WDA_EXCLUDEFROMCAPTURE for 1 DWM frame (~10ms, zero visual flicker on screen)
+    /// and immediately restores WDA_NONE so screenshot/recording apps can always capture the Island.
     /// </summary>
     public async Task<CaptureFrameResult?> CaptureBackdropOffThreadAsync(
         int physX, int physY, int physW, int physH,
         int targetW, int targetH,
         double blurSigma,
-        Rect activeViewboxNormalized)
+        Rect activeViewboxNormalized,
+        IntPtr transientExcludeHwnd = default)
     {
-        if (_disposed || !_excludedFromCapture) return null;
+        if (_disposed || !_exclusionApiSupported) return null;
+        if (!_excludedFromCapture && transientExcludeHwnd == IntPtr.Zero) return null;
         if (Interlocked.CompareExchange(ref _captureInFlight, 1, 0) != 0) return null;
 
         try
         {
             return await Task.Run(() =>
             {
-                if (_disposed || !_excludedFromCapture) return null;
+                if (_disposed || !_exclusionApiSupported) return null;
 
                 int w = Math.Clamp(targetW, 32, 420);
                 int h = Math.Clamp(targetH, 32, 420);
@@ -146,17 +157,36 @@ public sealed class BackdropCaptureService : IDisposable
                     EnsureGdiBuffer(w, h);
                     if (_memDc == IntPtr.Zero || _dibBits == IntPtr.Zero) return null;
 
-                    IntPtr screenDc = GetDC(IntPtr.Zero);
-                    if (screenDc == IntPtr.Zero) return null;
+                    bool usedTransient = false;
+                    if (!_excludedFromCapture && transientExcludeHwnd != IntPtr.Zero)
+                    {
+                        if (!SetWindowDisplayAffinity(transientExcludeHwnd, WDA_EXCLUDEFROMCAPTURE))
+                        {
+                            _exclusionApiSupported = false;
+                            return null;
+                        }
+                        usedTransient = true;
+                        // Wait 1 DWM vsync frame so DWM excludes the window from desktop capture (zero monitor flicker)
+                        try { DwmFlush(); } catch { Thread.Sleep(16); }
+                    }
+
+                    IntPtr screenDc = IntPtr.Zero;
                     try
                     {
+                        screenDc = GetDC(IntPtr.Zero);
+                        if (screenDc == IntPtr.Zero) return null;
                         SetStretchBltMode(_memDc, COLORONCOLOR);
                         if (!StretchBlt(_memDc, 0, 0, w, h, screenDc, physX, physY, physW, physH, SRCCOPY))
                             return null;
                     }
                     finally
                     {
-                        ReleaseDC(IntPtr.Zero, screenDc);
+                        if (screenDc != IntPtr.Zero)
+                            ReleaseDC(IntPtr.Zero, screenDc);
+                        if (usedTransient)
+                        {
+                            try { SetWindowDisplayAffinity(transientExcludeHwnd, _excludedFromCapture ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE); } catch { }
+                        }
                     }
 
                     if (_workBufA == null || _workBufA.Length != totalBytes)
@@ -171,12 +201,11 @@ public sealed class BackdropCaptureService : IDisposable
                 // Measure perceived luminance directly behind the active pill/panel before blur
                 double luma = ComputeRegionLuminance(srcCopy, w, h, activeViewboxNormalized);
 
-                // Fast 3-pass separable sliding-window box blur approximating Gaussian sigma (~6.53 logical px)
-                // Because buffer is 0.5x logical resolution, buffer sigma = blurSigma * 0.5
-                double bufSigma = Math.Clamp(blurSigma * 0.5, 1.0, 10.0);
-                int r1 = Math.Clamp((int)Math.Round(bufSigma * 0.92), 1, 14);
+                // Fast 3-pass separable sliding-window box blur tuned for silky Win11 Fluent Acrylic (~28-32px blur)
+                double bufSigma = Math.Clamp(blurSigma * 0.5, 2.0, 16.0);
+                int r1 = Math.Clamp((int)Math.Round(bufSigma * 1.15), 2, 18);
                 int r2 = r1;
-                int r3 = Math.Max(1, r1 - 1);
+                int r3 = Math.Max(2, r1 - 1);
 
                 byte[] temp = _workBufB!;
                 BoxBlurPass(srcCopy, temp, w, h, r1);
@@ -409,5 +438,38 @@ public sealed class BackdropCaptureService : IDisposable
         _workBufA = null;
         _workBufB = null;
         _targetBitmap = null;
+    }
+
+    /// <summary>
+    /// Procedurally generates a seamless 128x128 monochrome Win11 Acrylic fine noise TileBrush
+    /// (gives authentic Microsoft Fluent frosted glass micro-grain with zero external asset files).
+    /// </summary>
+    public static ImageBrush CreateAcrylicNoiseBrush()
+    {
+        const int size = 128;
+        byte[] pixels = new byte[size * size * 4];
+        var rng = new Random(114514);
+        for (int i = 0; i < pixels.Length; i += 4)
+        {
+            byte v = (byte)rng.Next(180, 256);
+            byte a = (byte)rng.Next(0, 180);
+            pixels[i] = v;
+            pixels[i + 1] = v;
+            pixels[i + 2] = v;
+            pixels[i + 3] = a;
+        }
+
+        var bmp = BitmapSource.Create(size, size, 96, 96, PixelFormats.Bgra32, null, pixels, size * 4);
+        bmp.Freeze();
+
+        var brush = new ImageBrush(bmp)
+        {
+            TileMode = TileMode.Tile,
+            Viewport = new Rect(0, 0, size, size),
+            ViewportUnits = BrushMappingMode.Absolute,
+            Stretch = Stretch.None
+        };
+        brush.Freeze();
+        return brush;
     }
 }

@@ -74,7 +74,8 @@ public sealed class AiAssistantService
 
     private const int MaxStoredMessages = 60;
     private const int MaxContextMessages = 16;
-    private const int MaxAgentSteps = 12;
+    private const int MaxAgentSteps = 30;
+    private const int MaxRetainedVisionFrames = 2;
 
     private static readonly HttpClient StreamClient = CreateStreamClient();
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
@@ -153,16 +154,17 @@ public sealed class AiAssistantService
         Func<string, string, string> describeTool,
         Action<string> onDelta,
         Action<int, int, string, bool> onAgentStep,
-        CancellationToken token)
+        CancellationToken token,
+        Func<string, string, ToolRiskLevel, ToolRiskLevel>? evaluateRisk = null)
     {
         string trimmedUrl = (baseUrl ?? "").Trim().TrimEnd('/');
         if (string.IsNullOrEmpty(trimmedUrl))
-            throw new InvalidOperationException("请先在「设置 → AI 与 MCP」中填写 API 地址");
+            throw new InvalidOperationException("请先在「设置 → AI · MCP」中填写 API 地址");
 
         bool isLocal = trimmedUrl.Contains("localhost", StringComparison.OrdinalIgnoreCase) ||
                        trimmedUrl.Contains("127.0.0.1", StringComparison.OrdinalIgnoreCase);
         if (!isLocal && string.IsNullOrWhiteSpace(apiKey))
-            throw new InvalidOperationException("请先在「设置 → AI 与 MCP」中填写 API Key");
+            throw new InvalidOperationException("请先在「设置 → AI · MCP」中填写 API Key");
 
         string endpoint = trimmedUrl.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase)
             ? trimmedUrl
@@ -172,23 +174,31 @@ public sealed class AiAssistantService
             ? "请帮我看看这张屏幕截图的内容，简洁清晰地解答或总结要点。"
             : userPrompt.Trim();
 
+        string effectiveModel = string.IsNullOrWhiteSpace(model) ? "gpt-4o-mini" : model.Trim();
+        bool visionSupported = !IsLikelyTextOnlyModel(effectiveModel);
         bool hasTools = tools.Count > 0;
+
         string systemPrompt = hasTools
-            ? "你是 Windows 灵动岛中的原生桌面 AI 助手（v4.0），支持连续多轮对话、看屏幕识图、L3 电脑操作以及外部 MCP 工具。" +
-              "当用户要求你操作电脑、打开软件、调节系统或调用 MCP 时，请主动使用工具分步完成：在执行鼠标点击前优先调用 capture_screen 或 inspect_ui_tree 获取准确坐标。" +
-              "普通问答请直接回答，不要无故调用工具。回答简洁清晰、直击重点。"
+            ? "你是 Windows 灵动岛中的原生桌面 Computer Use AI 智能体（v4.0），具备类似 Codex 的连续电脑操作与浏览器控制能力。\n" +
+              "【连续操作工作流（严格遵守）】\n" +
+              "1. 网页任务（查资料、逛网站、填表、点击网页）：优先使用 browser_open_url / browser_get_page / browser_click / browser_type / browser_scroll，直接按网页元素编号 [0],[1]... 连续操作。\n" +
+              "2. 桌面软件任务：先用 list_apps 或 list_windows 定位目标应用与 window_id → 用 launch_app 打开或切到前台 → 用 get_window_state 获取带编号 [0],[1]... 的无障碍控件树与焦点 → 优先用 element_index 调用 click / set_value / perform_secondary_action（比猜像素坐标准得多），需要输入文本优先用 set_value 或 type_text，快捷键用 press_key。\n" +
+              "3. 自动刷新闭环（Act & Refresh）：每次 click / set_value / type_text / press_key / browser_click 等操作后，工具结果里会自动附带最新窗口/网页状态与更新后的编号，请直接根据新编号继续下一步，不要重复无意义的观察。\n" +
+              "4. 连续完成：复杂任务支持最多 30 步连续执行，请一路执行到目标真正完成并验证结果后再向用户简洁汇报；普通闲聊或知识问答请直接文字回答，不要无故调用工具。" +
+              (visionSupported ? "" : "\n5. 当前为纯文本模型模式：调用 get_window_state 时请设 include_screenshot=false，完全依赖编号无障碍树、document_text 和 browser_get_page 同样可以精准完成连续操作。")
             : "你是 Windows 灵动岛里的桌面 AI 助手。回答请尽量简洁、清晰、直击重点，适合在紧凑浮窗中快速阅读。";
 
         var msgList = new List<object>
         {
             new { role = "system", content = systemPrompt }
         };
+        var visionMsgIndices = new List<int>();
 
         int skip = Math.Max(0, _history.Count - MaxContextMessages);
         for (int i = skip; i < _history.Count; i++)
             msgList.Add(new { role = _history[i].Role, content = _history[i].Text });
 
-        if (jpegImageBytes != null && jpegImageBytes.Length > 0)
+        if (jpegImageBytes != null && jpegImageBytes.Length > 0 && visionSupported)
         {
             string dataUri = "data:image/jpeg;base64," + Convert.ToBase64String(jpegImageBytes);
             msgList.Add(new
@@ -200,10 +210,14 @@ public sealed class AiAssistantService
                     new { type = "image_url", image_url = new { url = dataUri, detail = "auto" } }
                 }
             });
+            visionMsgIndices.Add(msgList.Count - 1);
         }
         else
         {
-            msgList.Add(new { role = "user", content = cleanPrompt });
+            string promptText = (jpegImageBytes != null && jpegImageBytes.Length > 0 && !visionSupported)
+                ? cleanPrompt + "\n（提示：当前模型不支持直接读图，请优先通过 get_window_state(include_screenshot=false) 读取当前窗口控件与文本）"
+                : cleanPrompt;
+            msgList.Add(new { role = "user", content = promptText });
         }
 
         _history.Add(new AiChatMessage("user", cleanPrompt, jpegImageBytes != null));
@@ -237,7 +251,7 @@ public sealed class AiAssistantService
         var executedStepLogs = new List<string>();
         bool sessionAutoApprove = false;
         var finalAnswerBuilder = new StringBuilder();
-        string effectiveModel = string.IsNullOrWhiteSpace(model) ? "gpt-4o-mini" : model.Trim();
+        bool retriedWithoutVision = false;
 
         for (int step = 1; step <= MaxAgentSteps; step++)
         {
@@ -248,7 +262,7 @@ public sealed class AiAssistantService
                 ["model"] = effectiveModel,
                 ["messages"] = msgList,
                 ["stream"] = true,
-                ["temperature"] = 0.5
+                ["temperature"] = 0.35
             };
             if (openAiTools != null)
             {
@@ -267,6 +281,27 @@ public sealed class AiAssistantService
             if (!resp.IsSuccessStatusCode)
             {
                 string errBody = await resp.Content.ReadAsStringAsync(token);
+
+                // Auto-downgrade cleanly for text-only endpoints (e.g. DeepSeek) that reject image_url arrays
+                if (visionSupported && !retriedWithoutVision && (int)resp.StatusCode == 400 &&
+                    (errBody.Contains("image_url", StringComparison.OrdinalIgnoreCase) ||
+                     errBody.Contains("multimodal", StringComparison.OrdinalIgnoreCase) ||
+                     errBody.Contains("vision", StringComparison.OrdinalIgnoreCase) ||
+                     errBody.Contains("expected a string", StringComparison.OrdinalIgnoreCase) ||
+                     errBody.Contains("unknown variant", StringComparison.OrdinalIgnoreCase)))
+                {
+                    visionSupported = false;
+                    retriedWithoutVision = true;
+                    foreach (int vIdx in visionMsgIndices)
+                    {
+                        if (vIdx >= 0 && vIdx < msgList.Count)
+                            msgList[vIdx] = new { role = "user", content = "（已自动切换为纯无障碍树/DOM模式，请继续基于控件编号完成任务）" };
+                    }
+                    visionMsgIndices.Clear();
+                    step--;
+                    continue;
+                }
+
                 // If model/endpoint does not support tools parameter, retry cleanly once without tools
                 if (openAiTools != null && step == 1 && (int)resp.StatusCode == 400 &&
                     (errBody.Contains("tool", StringComparison.OrdinalIgnoreCase) || errBody.Contains("function", StringComparison.OrdinalIgnoreCase)))
@@ -340,7 +375,7 @@ public sealed class AiAssistantService
                 tool_calls = callsPayload
             });
 
-            // Execute each requested tool call with 3-tier safety check
+            // Execute each requested tool call with 3-tier safety check + dynamic risk escalation
             byte[]? latestVisionFrame = null;
             foreach (var tc in callsOrdered)
             {
@@ -349,7 +384,8 @@ public sealed class AiAssistantService
                 if (string.IsNullOrWhiteSpace(argsJson)) argsJson = "{}";
 
                 toolLookup.TryGetValue(tc.Name, out var def);
-                var risk = def?.Risk ?? ToolRiskLevel.Interactive;
+                var baseRisk = def?.Risk ?? ToolRiskLevel.Interactive;
+                var risk = evaluateRisk != null ? evaluateRisk(tc.Name, argsJson, baseRisk) : baseRisk;
                 string srcLabel = def?.SourceLabel ?? "工具";
                 string friendly = describeTool(tc.Name, argsJson);
 
@@ -376,12 +412,18 @@ public sealed class AiAssistantService
                 }
                 else
                 {
-                    bool isDesktopAction = tc.Name is "capture_screen" or "mouse_action" or "keyboard_action" or "inspect_ui_tree" or "launch_app_or_url";
+                    bool isDesktopAction = tc.Name is
+                        "get_window_state" or "capture_screen" or "click" or "set_value" or
+                        "perform_secondary_action" or "type_text" or "press_key" or "scroll" or
+                        "drag" or "launch_app" or "activate_window" or "wait" or
+                        "browser_open_url" or "browser_get_page" or "browser_click" or "browser_type" or "browser_scroll" or
+                        "mouse_action" or "keyboard_action" or "inspect_ui_tree" or "launch_app_or_url";
+
                     onAgentStep(step, MaxAgentSteps, friendly, isDesktopAction);
                     executedStepLogs.Add($"{srcLabel} · {friendly}");
 
                     execResult = await executeToolAsync(tc.Name, argsJson, token);
-                    if (execResult.AttachedJpegBytes != null && execResult.AttachedJpegBytes.Length > 0)
+                    if (visionSupported && execResult.AttachedJpegBytes != null && execResult.AttachedJpegBytes.Length > 0)
                         latestVisionFrame = execResult.AttachedJpegBytes;
                 }
 
@@ -393,19 +435,28 @@ public sealed class AiAssistantService
                 });
             }
 
-            // If any tool captured a fresh screenshot (e.g. capture_screen), attach it for the next vision turn
-            if (latestVisionFrame != null)
+            // Sliding Vision Window: keep only the latest 2 screenshots to keep 30-step runs fast & lean
+            if (latestVisionFrame != null && visionSupported)
             {
+                while (visionMsgIndices.Count >= MaxRetainedVisionFrames)
+                {
+                    int oldIdx = visionMsgIndices[0];
+                    visionMsgIndices.RemoveAt(0);
+                    if (oldIdx >= 0 && oldIdx < msgList.Count)
+                        msgList[oldIdx] = new { role = "user", content = "[早期屏幕截图已自动折叠以节省上下文]" };
+                }
+
                 string dataUri = "data:image/jpeg;base64," + Convert.ToBase64String(latestVisionFrame);
                 msgList.Add(new
                 {
                     role = "user",
                     content = new object[]
                     {
-                        new { type = "text", text = "这是刚截取的最新屏幕画面，请结合当前界面继续完成任务，若已完成请简洁汇报结果。" },
+                        new { type = "text", text = "这是刚截取的最新窗口/屏幕画面（如有编号角标则与控件树的 [index] 一一对应），请继续执行下一步；若任务已全部完成请简洁汇报结果。" },
                         new { type = "image_url", image_url = new { url = dataUri, detail = "auto" } }
                     }
                 });
+                visionMsgIndices.Add(msgList.Count - 1);
             }
 
             if (turnText.Length > 0)
@@ -417,7 +468,7 @@ public sealed class AiAssistantService
 
         string finalAnswer = finalAnswerBuilder.ToString().Trim();
         if (finalAnswer.Length == 0 && executedStepLogs.Count > 0)
-            finalAnswer = "已完成操作。";
+            finalAnswer = "已完成连续操作。";
 
         if (finalAnswer.Length > 0 || executedStepLogs.Count > 0)
         {
@@ -425,6 +476,17 @@ public sealed class AiAssistantService
             TrimAndSaveHistory();
         }
         return finalAnswer;
+    }
+
+    private static bool IsLikelyTextOnlyModel(string model)
+    {
+        string m = (model ?? "").Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(m)) return false;
+        if (m.Contains("vl") || m.Contains("vision") || m.Contains("4o") || m.Contains("gemini") ||
+            m.Contains("claude-3") || m.Contains("claude-sonnet") || m.Contains("claude-opus") ||
+            m.Contains("4v") || m.Contains("llava") || m.Contains("gpt-5") || m.Contains("o3") || m.Contains("o4"))
+            return false;
+        return m.StartsWith("deepseek-") || m is "qwen-turbo" or "qwen-plus" or "qwen-max" or "glm-4-flash";
     }
 
     private void TrimAndSaveHistory()
