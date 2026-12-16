@@ -12,6 +12,25 @@ using System.Threading.Tasks;
 
 namespace Island.Services;
 
+public enum ToolRiskLevel
+{
+    Safe,        // Auto-executed read-only queries
+    Interactive, // External MCP tools: prompt Allow Once / Allow Task Session / Deny
+    HighRisk     // High-risk actions: always prompt Allow Once / Deny
+}
+
+public sealed record ToolDefinition(
+    string Name,
+    string Description,
+    string ParametersSchemaJson,
+    ToolRiskLevel Risk,
+    string SourceLabel);
+
+public sealed record ToolExecutionResult(
+    string TextOutput,
+    byte[]? AttachedJpegBytes = null,
+    bool IsError = false);
+
 public enum ToolApprovalDecision
 {
     AllowOnce,
@@ -179,13 +198,7 @@ public sealed class AiAssistantService
         bool hasTools = tools.Count > 0;
 
         string systemPrompt = hasTools
-            ? "你是 Windows 灵动岛中的原生桌面 Computer Use AI 智能体（v4.0），具备类似 Codex 的连续电脑操作与浏览器控制能力。\n" +
-              "【连续操作工作流（严格遵守）】\n" +
-              "1. 网页任务（查资料、逛网站、填表、点击网页）：优先使用 browser_open_url / browser_get_page / browser_click / browser_type / browser_scroll，直接按网页元素编号 [0],[1]... 连续操作。\n" +
-              "2. 桌面软件任务：先用 list_apps 或 list_windows 定位目标应用与 window_id → 用 launch_app 打开或切到前台 → 用 get_window_state 获取带编号 [0],[1]... 的无障碍控件树与焦点 → 优先用 element_index 调用 click / set_value / perform_secondary_action（比猜像素坐标准得多），需要输入文本优先用 set_value 或 type_text，快捷键用 press_key。\n" +
-              "3. 自动刷新闭环（Act & Refresh）：每次 click / set_value / type_text / press_key / browser_click 等操作后，工具结果里会自动附带最新窗口/网页状态与更新后的编号，请直接根据新编号继续下一步，不要重复无意义的观察。\n" +
-              "4. 连续完成：复杂任务支持最多 30 步连续执行，请一路执行到目标真正完成并验证结果后再向用户简洁汇报；普通闲聊或知识问答请直接文字回答，不要无故调用工具。" +
-              (visionSupported ? "" : "\n5. 当前为纯文本模型模式：调用 get_window_state 时请设 include_screenshot=false，完全依赖编号无障碍树、document_text 和 browser_get_page 同样可以精准完成连续操作。")
+            ? "你是 Windows 灵动岛里的桌面 AI 助手，并已挂载外部 MCP 工具。请尽量简洁、清晰地回答问题；仅在需要完成外部操作或查询时调用合适的 MCP 工具，普通问答请直接文字回复。"
             : "你是 Windows 灵动岛里的桌面 AI 助手。回答请尽量简洁、清晰、直击重点，适合在紧凑浮窗中快速阅读。";
 
         var msgList = new List<object>
@@ -215,7 +228,7 @@ public sealed class AiAssistantService
         else
         {
             string promptText = (jpegImageBytes != null && jpegImageBytes.Length > 0 && !visionSupported)
-                ? cleanPrompt + "\n（提示：当前模型不支持直接读图，请优先通过 get_window_state(include_screenshot=false) 读取当前窗口控件与文本）"
+                ? cleanPrompt + "\n（提示：当前配置的模型不支持视觉识图，请在「设置 → AI · MCP」切换支持视觉的模型，如 gpt-4o-mini / qwen-vl-max / gemini-2.5-flash）"
                 : cleanPrompt;
             msgList.Add(new { role = "user", content = promptText });
         }

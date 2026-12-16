@@ -86,6 +86,7 @@ public sealed class MessageIslandService : IDisposable
     private readonly ConcurrentDictionary<IslandMessageSource, DateTime> _lastSilentSinceUtc = new();
     private readonly ConcurrentDictionary<IslandMessageSource, Dictionary<string, (int Count, string Raw)>> _uiaUnreadBaseline = new();
     private readonly HashSet<uint> _seenNotificationIds = new();
+    private readonly HashSet<uint> _dismissedNotificationIds = new();
     private readonly List<IslandMessage> _recentMessages = new();
     private readonly object _historyLock = new();
     private int _pollTickCounter;
@@ -108,6 +109,7 @@ public sealed class MessageIslandService : IDisposable
     private bool _disposed;
 
     public event Action<IslandMessage>? MessageArrived;
+    public event Action<MailMessageItem>? ToastOtpDetected;
     public event Action<int>? BadgeCountChanged;
 
     public bool IsListenerAttached => _listenerAttached;
@@ -273,10 +275,18 @@ public sealed class MessageIslandService : IDisposable
             if (listener.GetAccessStatus() == UserNotificationListenerAccessStatus.Allowed)
             {
                 var notifications = await listener.GetNotificationsAsync(NotificationKinds.Toast);
-                foreach (var n in notifications.OrderByDescending(x => x.CreationTime).Take(maxCount))
+                foreach (var n in notifications.OrderByDescending(x => x.CreationTime).Take(maxCount * 2))
                 {
+                    bool dismissed;
+                    lock (_historyLock) dismissed = _dismissedNotificationIds.Contains(n.Id);
+                    if (dismissed) continue;
+
                     var msg = await ParseUserNotificationAsync(n);
-                    if (msg != null) output.Add(msg);
+                    if (msg != null)
+                    {
+                        output.Add(msg);
+                        if (output.Count >= maxCount) break;
+                    }
                 }
             }
         }
@@ -295,17 +305,65 @@ public sealed class MessageIslandService : IDisposable
         return output.OrderByDescending(m => m.Timestamp).Take(maxCount).ToList();
     }
 
+    public void DismissMessage(IslandMessage msg)
+    {
+        if (msg == null) return;
+        lock (_historyLock)
+        {
+            if (msg.NotificationId != 0) _dismissedNotificationIds.Add(msg.NotificationId);
+            _recentMessages.RemoveAll(m =>
+                (msg.NotificationId != 0 && m.NotificationId == msg.NotificationId) ||
+                (m.Source == msg.Source && m.Sender == msg.Sender && m.Preview == msg.Preview && m.Timestamp == msg.Timestamp));
+        }
+        if (msg.NotificationId != 0)
+        {
+            try { UserNotificationListener.Current.RemoveNotification(msg.NotificationId); } catch { }
+        }
+        EmitBadgeIfChanged(Math.Max(0, _lastBadgeCount - 1));
+    }
+
+    public async Task ClearAllMessagesAsync()
+    {
+        lock (_historyLock)
+        {
+            foreach (var m in _recentMessages)
+            {
+                if (m.NotificationId != 0) _dismissedNotificationIds.Add(m.NotificationId);
+            }
+            _recentMessages.Clear();
+        }
+        try
+        {
+            var listener = UserNotificationListener.Current;
+            if (listener.GetAccessStatus() == UserNotificationListenerAccessStatus.Allowed)
+            {
+                var notifications = await listener.GetNotificationsAsync(NotificationKinds.Toast);
+                foreach (var n in notifications)
+                {
+                    lock (_historyLock) _dismissedNotificationIds.Add(n.Id);
+                    try { listener.RemoveNotification(n.Id); } catch { }
+                }
+            }
+        }
+        catch { }
+        EmitBadgeIfChanged(0);
+    }
+
     public static void FocusSourceApp(IslandMessageSource source)
     {
-        switch (source)
+        // Run off UI thread so UIA tray lookup & wake never stall WPF animations
+        _ = Task.Run(() =>
         {
-            case IslandMessageSource.WeChat:
-                SystemMonitorService.FocusProcessMainWindow("Weixin", "WeChat");
-                break;
-            case IslandMessageSource.QQ:
-                SystemMonitorService.FocusProcessMainWindow("QQ", "TIM");
-                break;
-        }
+            switch (source)
+            {
+                case IslandMessageSource.WeChat:
+                    SystemMonitorService.FocusProcessMainWindow("Weixin", "WeChat");
+                    break;
+                case IslandMessageSource.QQ:
+                    SystemMonitorService.FocusProcessMainWindow("QQ", "TIM");
+                    break;
+            }
+        });
     }
 
     private async Task SeedExistingNotificationsAsync(UserNotificationListener listener)
@@ -401,6 +459,28 @@ public sealed class MessageIslandService : IDisposable
                     {
                         RecordOnly(msg);
                         continue;
+                    }
+
+                    // Windows Toast OTP extraction (zero-config fallback for Outlook / Hotmail / Edge / Mail notifications!)
+                    if (msg.Source == IslandMessageSource.System)
+                    {
+                        string? toastOtp = MailMonitorService.ExtractOtpCode($"{msg.AppName} {msg.Sender}", msg.Preview);
+                        if (!string.IsNullOrEmpty(toastOtp))
+                        {
+                            RecordOnly(msg);
+                            ToastOtpDetected?.Invoke(new MailMessageItem(
+                                "toast",
+                                msg.AppName,
+                                string.IsNullOrWhiteSpace(msg.AppName) ? "系统通知" : msg.AppName,
+                                msg.NotificationId,
+                                string.IsNullOrWhiteSpace(msg.Sender) ? msg.AppName : msg.Sender,
+                                "",
+                                msg.Sender,
+                                msg.Preview,
+                                toastOtp,
+                                msg.Timestamp));
+                            continue;
+                        }
                     }
 
                     RecordAndEmit(msg);

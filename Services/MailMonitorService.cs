@@ -49,26 +49,27 @@ public sealed class MailMonitorService : IDisposable
         new("QQ", "QQ 邮箱", "imap.qq.com", 993, "QQ 邮箱网页版 → 设置 → 账号 → 开启 IMAP/SMTP 服务 → 生成 16 位授权码（非 QQ 登录密码）"),
         new("Gmail", "Gmail", "imap.gmail.com", 993, "Google 账号开启两步验证 → 搜索「应用专用密码」生成 16 位密码（带空格可直接粘贴，自动适配代理）"),
         new("163", "网易 163", "imap.163.com", 993, "163 邮箱设置 → POP3/SMTP/IMAP → 开启 IMAP 并获取客户端授权密码"),
-        new("Outlook", "Outlook", "outlook.office365.com", 993, "使用邮箱地址与应用专用密码连接（端口 993 SSL）")
+        new("Aliyun", "阿里邮箱", "imap.aliyun.com", 993, "使用完整阿里邮箱地址与客户端密码连接（端口 993 SSL）")
     };
 
     private static readonly Regex HtmlTagRegex = new(@"<[^>]+>", RegexOptions.Compiled);
     private static readonly Regex MultiSpaceRegex = new(@"\s+", RegexOptions.Compiled);
 
     private static readonly Regex OtpCueRegex = new(
-        @"(验证码|校验码|动态码|安全码|登录码|确认码|激活码|一次性密码|短信码|口令|verification\s*code|security\s*code|login\s*code|sign[\s-]*in\s*code|one[\s-]*time|passcode|\botp\b|\b2fa\b|auth(?:entication)?\s*code|confirm(?:ation)?\s*code|pin\s*code)",
+        @"(验证码|校验码|动态码|安全码|登录码|确认码|激活码|一次性密码|一次性代码|单次使用代码|单次代码|安全代码|验证代码|登录代码|确认代码|动态代码|一次性验证码|访问代码|授权代码|短信码|口令|verification\s*code|security\s*code|login\s*code|sign[\s-]*in\s*code|single[\s-]*use\s*code|one[\s-]*time\s*(?:pass)?code|one[\s-]*time\s*password|passcode|access\s*code|\botp\b|\b2fa\b|auth(?:entication)?\s*code|confirm(?:ation)?\s*code|pin\s*code|\bcode\s*(?:is|:)\s*[\dA-Z])",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex ExplicitCodeAfterCueRegex = new(
-        @"(?:验证码|校验码|动态码|安全码|登录码|确认码|code|otp|passcode|pin)\s*(?:为|是|:|：|is|\s){1,4}[\[\(【「""'\*]*\b([A-Z0-9]{4,8}|\d{3}[\s-]\d{3})\b",
+        @"(?:验证码|校验码|动态码|安全码|登录码|确认码|激活码|一次性密码|一次性代码|单次使用代码|单次代码|安全代码|验证代码|登录代码|确认代码|动态代码|一次性验证码|访问代码|授权代码|single[\s-]*use\s*code|one[\s-]*time\s*(?:pass)?code|security\s*code|verification\s*code|login\s*code|sign[\s-]*in\s*code|access\s*code|code|otp|passcode|pin)\s*(?:为|是|如下|:|：|is|\s){0,6}[\s:：,.\[\(【「""'\*<>-]{0,18}(?:\bG-)?\b(\d{4,8}|\d{3}[\s-]\d{3}|[A-Z0-9]{6,8})\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex StandaloneDigitCodeRegex = new(
-        @"(?<![A-Za-z0-9#/\.\-])(\d{4,8}|\d{3}[\s-]\d{3})(?![A-Za-z0-9/\.\-%])",
+        @"(?:(?<![A-Za-z0-9#/\.\-¥￥$])|\bG-)(\d{4,8}|\d{3}[\s-]\d{3})(?![A-Za-z0-9/\.\-%:：])",
         RegexOptions.Compiled);
 
     private readonly ConcurrentDictionary<string, MailAccountStatus> _statuses = new();
     private readonly List<MailMessageItem> _recentEmails = new();
+    private readonly HashSet<string> _dismissedMailKeys = new();
     private readonly object _mailLock = new();
     private CancellationTokenSource? _runCts;
     private bool _disposed;
@@ -117,6 +118,25 @@ public sealed class MailMonitorService : IDisposable
     {
         lock (_mailLock)
             return _recentEmails.Take(max).ToList();
+    }
+
+    public void DismissEmail(string accountId, uint uid)
+    {
+        lock (_mailLock)
+        {
+            _dismissedMailKeys.Add($"{accountId}:{uid}");
+            _recentEmails.RemoveAll(e => e.AccountId == accountId && e.Uid == uid);
+        }
+    }
+
+    public void ClearRecentEmails()
+    {
+        lock (_mailLock)
+        {
+            foreach (var e in _recentEmails)
+                _dismissedMailKeys.Add($"{e.AccountId}:{e.Uid}");
+            _recentEmails.Clear();
+        }
     }
 
     public IReadOnlyList<MailAccountStatus> GetStatuses() => _statuses.Values.ToList();
@@ -380,7 +400,7 @@ public sealed class MailMonitorService : IDisposable
                         await client.IdentifyAsync(new ImapImplementation
                         {
                             Name = "WindowsIsland",
-                            Version = "4.1.0",
+                            Version = "4.2.0",
                             Vendor = "WindowsIsland"
                         }, connCts.Token).ConfigureAwait(false);
                     }
@@ -544,6 +564,7 @@ public sealed class MailMonitorService : IDisposable
     {
         lock (_mailLock)
         {
+            if (_dismissedMailKeys.Contains($"{item.AccountId}:{item.Uid}")) return;
             if (_recentEmails.Any(e => e.AccountId == item.AccountId && e.Uid == item.Uid)) return;
             _recentEmails.Insert(0, item);
             if (_recentEmails.Count > 24)
@@ -556,7 +577,7 @@ public sealed class MailMonitorService : IDisposable
         string combined = $"{subject}\n{body}";
         if (!OtpCueRegex.IsMatch(combined)) return null;
 
-        // Pass 1: Explicit code immediately following a verification keyword
+        // Pass 1: Explicit code immediately (or across a newline) following a verification keyword
         foreach (Match m in ExplicitCodeAfterCueRegex.Matches(combined))
         {
             string candidate = NormalizeCode(m.Groups[1].Value);
@@ -581,6 +602,13 @@ public sealed class MailMonitorService : IDisposable
     {
         if (code.Length is < 4 or > 8) return false;
         if (!code.Any(char.IsDigit)) return false;
+        // Reject common English words that sneak into alphanumeric groups or hex-like lowercase
+        if (code.Any(char.IsLetter))
+        {
+            int digits = code.Count(char.IsDigit);
+            if (digits < 2) return false; // Real alphanumeric OTPs almost always contain >= 2 digits
+            if (code.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) return false;
+        }
         if (code.Length == 4 && int.TryParse(code, out int yr) && yr is >= 2020 and <= 2035) return false;
         if (code.Distinct().Count() == 1 && code[0] == '0') return false;
         return true;
@@ -616,6 +644,7 @@ public sealed class MailMonitorService : IDisposable
         "QQ" => "https://mail.qq.com",
         "Gmail" => "https://mail.google.com",
         "163" => "https://mail.163.com",
+        "Aliyun" => "https://mail.aliyun.com",
         "Outlook" => "https://outlook.live.com",
         _ => "https://mail.qq.com"
     };

@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Automation;
 using System.Windows.Media;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
@@ -55,7 +56,9 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    private const uint KEYEVENTF_KEYUP = 0x0002;
     [DllImport("shell32.dll")] private static extern int SHQueryUserNotificationState(out QUERY_USER_NOTIFICATION_STATE pquns);
     [DllImport("shell32.dll")] private static extern int SHEmptyRecycleBin(IntPtr hwnd, string? pszRootPath, uint dwFlags);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
@@ -483,7 +486,6 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
         if (hwnd == IntPtr.Zero) return;
         try
         {
-            if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
 
             IntPtr fg = GetForegroundWindow();
@@ -539,14 +541,15 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
         if (pids.Count == 0)
             return false;
 
-        // Enumerate ALL top-level windows (including tray-hidden WS_VISIBLE == 0 windows!)
-        // so WeChat 4.0 (Qt51514QWindowIcon, title "微信") & QQ NT wake their existing logged-in window
-        // directly instead of spawning a second Weixin.exe login instance!
-        IntPtr bestHwnd = IntPtr.Zero;
+        // Tier 1: Strictly match VISIBLE top-level windows only!
+        // IMPORTANT: Never call ShowWindow(SW_SHOW) on a tray-hidden WeChat 4.0 Qt5 window (WS_VISIBLE == 0),
+        // because Qt's BackingStore is suspended while hidden and forcing SW_SHOW produces a frozen white blank window!
+        IntPtr bestVisibleHwnd = IntPtr.Zero;
         int bestScore = int.MinValue;
 
         EnumWindows((h, _) =>
         {
+            if (!IsWindowVisible(h)) return true;
             GetWindowThreadProcessId(h, out uint pid);
             if (!pids.Contains(pid)) return true;
 
@@ -566,7 +569,8 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
             if (!GetWindowRect(h, out RECT rect)) return true;
             int w = rect.Right - rect.Left;
             int ht = rect.Bottom - rect.Top;
-            if (w < 120 || ht < 80) return true;
+            // Allow minimized-to-taskbar windows (IsIconic has tiny rect around -32000)
+            if (!IsIconic(h) && (w < 200 || ht < 140)) return true;
 
             int score = 0;
             if (cls.Equals("WeChatMainWndForPC", StringComparison.OrdinalIgnoreCase)) score += 1000;
@@ -576,7 +580,7 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
                 title.Equals("TIM", StringComparison.OrdinalIgnoreCase))
                 score += 600;
             else if (title.Equals("Weixin", StringComparison.OrdinalIgnoreCase))
-                score += 100; // Lower priority than the real "微信" main chat window
+                score += 100;
             else if (!string.IsNullOrEmpty(title))
                 score += 180;
 
@@ -586,24 +590,150 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
                 cls.StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase))
                 score += 150;
 
-            if (IsWindowVisible(h)) score += 120;
             if (w >= 360 && ht >= 260) score += 200;
 
             if (score > bestScore)
             {
                 bestScore = score;
-                bestHwnd = h;
+                bestVisibleHwnd = h;
             }
             return true;
         }, IntPtr.Zero);
 
-        IntPtr target = bestHwnd != IntPtr.Zero ? bestHwnd : firstVisibleMain;
-        if (target != IntPtr.Zero)
+        IntPtr visibleTarget = bestVisibleHwnd != IntPtr.Zero ? bestVisibleHwnd : firstVisibleMain;
+        if (visibleTarget != IntPtr.Zero)
         {
-            ActivateWindow(target);
+            ActivateWindow(visibleTarget);
+            return true;
+        }
+
+        // Tier 2 & 3: App is minimized to system tray (no visible window).
+        // Wake via Windows Shell native UIA tray icon Invoke (triggers Qt's own BackingStore restore -> zero white screen, zero multi-open!).
+        bool isWeChat = processNames.Any(n => n.Equals("Weixin", StringComparison.OrdinalIgnoreCase) || n.Equals("WeChat", StringComparison.OrdinalIgnoreCase));
+        bool isQQ = processNames.Any(n => n.Equals("QQ", StringComparison.OrdinalIgnoreCase) || n.Equals("TIM", StringComparison.OrdinalIgnoreCase));
+        string[] trayKeywords = isWeChat ? new[] { "微信", "WeChat", "Weixin" }
+                              : isQQ ? new[] { "QQ", "TIM" }
+                              : processNames;
+
+        if (TryInvokeTrayIcon(trayKeywords))
+            return true;
+
+        // Tier 4: Safe default global wake hotkey (Ctrl+Alt+W for WeChat, Ctrl+Alt+Z for QQ)
+        if (isWeChat)
+        {
+            SendCtrlAltKey(0x57); // 'W'
+            return true;
+        }
+        if (isQQ)
+        {
+            SendCtrlAltKey(0x5A); // 'Z'
             return true;
         }
         return false;
+    }
+
+    private static bool TryInvokeTrayIcon(string[] keywords)
+    {
+        try
+        {
+            var root = AutomationElement.RootElement;
+            if (root == null) return false;
+
+            var tray = root.FindFirst(TreeScope.Children, new PropertyCondition(AutomationElement.ClassNameProperty, "Shell_TrayWnd"));
+            if (tray == null) return false;
+
+            // Tier 2: Check pinned tray icons and running taskbar buttons on Shell_TrayWnd directly
+            if (TryInvokeMatchingButton(tray, keywords))
+                return true;
+
+            // Tier 3: Open Windows 11/10 hidden tray overflow ("显示隐藏的图标" / "Show Hidden Icons") and invoke matching icon
+            var chevron = FindOverflowChevron(tray);
+            if (chevron != null && chevron.TryGetCurrentPattern(InvokePattern.Pattern, out object? chevPat) && chevPat is InvokePattern chevInvoke)
+            {
+                chevInvoke.Invoke();
+                Thread.Sleep(110);
+
+                var overflow = root.FindFirst(TreeScope.Children, new PropertyCondition(AutomationElement.ClassNameProperty, "TopLevelWindowForOverflowXamlIsland"))
+                            ?? root.FindFirst(TreeScope.Children, new PropertyCondition(AutomationElement.ClassNameProperty, "NotifyIconOverflowWindow"));
+                if (overflow != null && TryInvokeMatchingButton(overflow, keywords))
+                    return true;
+
+                // Close overflow popup if nothing matched so we leave taskbar tidy
+                try { chevInvoke.Invoke(); } catch { }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool TryInvokeMatchingButton(AutomationElement container, string[] keywords)
+    {
+        try
+        {
+            var buttons = container.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+            if (buttons == null) return false;
+            foreach (AutomationElement btn in buttons)
+            {
+                string name = "";
+                try { name = btn.Current.Name ?? ""; } catch { continue; }
+                if (string.IsNullOrWhiteSpace(name)) continue;
+
+                foreach (string kw in keywords)
+                {
+                    if (name.Contains(kw, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (btn.TryGetCurrentPattern(InvokePattern.Pattern, out object? pat) && pat is InvokePattern inv)
+                        {
+                            inv.Invoke();
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static AutomationElement? FindOverflowChevron(AutomationElement tray)
+    {
+        try
+        {
+            var buttons = tray.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+            if (buttons == null) return null;
+            foreach (AutomationElement btn in buttons)
+            {
+                string name = "";
+                string autoId = "";
+                try { name = btn.Current.Name ?? ""; autoId = btn.Current.AutomationId ?? ""; } catch { continue; }
+                if (name.Contains("显示隐藏的图标", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("Show Hidden Icons", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("Notification Chevron", StringComparison.OrdinalIgnoreCase) ||
+                    (autoId.Equals("SystemTrayIcon", StringComparison.OrdinalIgnoreCase) && name.Contains("隐藏", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return btn;
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static void SendCtrlAltKey(byte vk)
+    {
+        try
+        {
+            const byte VK_CONTROL = 0x11;
+            const byte VK_MENU = 0x12;
+            keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
+            keybd_event(VK_MENU, 0, 0, UIntPtr.Zero);
+            keybd_event(vk, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(25);
+            keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+        catch { }
     }
 
     [ComImport, Guid("294935CE-F637-4E7C-A41B-AB255460B862")]

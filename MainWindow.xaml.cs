@@ -59,7 +59,7 @@ public partial class MainWindow : Window
     private const double AiAgentHeight = 54;
     private const double ApprovalWidth = 396;
     private const double ApprovalHeight = 70;
-    private const double OtpWidth = 360;
+    private const double OtpWidth = 378;
     private const double OtpHeight = 58;
     private const double SmartClipWidth = 360;
     private const double SmartClipHeight = 54;
@@ -108,8 +108,6 @@ public partial class MainWindow : Window
     private readonly HardwareAlertService _hwAlerts = new();
     private readonly AiAssistantService _ai = new();
     private readonly McpClientService _mcp = new();
-    private readonly DesktopAutomationService _desktopAuto;
-    private readonly BrowserAutomationService _browserAuto = new();
     private readonly IslandMcpServerService _mcpServer;
     private readonly MediaCoordinator _media = new();
     private readonly MessageIslandService _messages = new();
@@ -196,6 +194,7 @@ public partial class MainWindow : Window
     private bool _isPanelPinned;
     private bool _isFullScreenHidden;
     private bool _isAutoHidden;
+    private bool _sessionSnoozed;
     private bool _hotKeyRegistered;
     private int _targetMonitorTopPx;
     private int _targetMonitorCenterXPx = 960;
@@ -258,7 +257,6 @@ public partial class MainWindow : Window
 
         _sysMonitor = new SystemMonitorService(_iconCache);
         _fileShelf = new FileShelfService(_iconCache);
-        _desktopAuto = new DesktopAutomationService(this, _sysMonitor, _media);
         _mcpServer = new IslandMcpServerService(HandleIncomingMcpToolAsync, HandleIncomingApprovalRequestAsync);
         _mediaState = _media.CurrentSnapshot;
         _isStartupEnabled = _config.CheckStartup();
@@ -556,6 +554,7 @@ public partial class MainWindow : Window
         _messages.ForegroundSilenceEnabled = _config.Current.ForegroundSilenceEnabled;
         _messages.SuppressAntigravityDuplicateToast = _config.Current.SuppressAntigravityDuplicateToast;
         _messages.MessageArrived += OnIslandMessageArrived;
+        _messages.ToastOtpDetected += OnMailOtpArrived;
         _messages.BadgeCountChanged += OnNotificationBadgeChanged;
 
         _mailMonitor.OtpArrived += OnMailOtpArrived;
@@ -597,6 +596,7 @@ public partial class MainWindow : Window
     {
         Dispatcher.BeginInvoke(() =>
         {
+            _sessionSnoozed = false;
             if (_isFullScreenHidden) _isFullScreenHidden = false;
             Visibility = Visibility.Visible;
             SummonIsland(focusAiInput: false);
@@ -717,6 +717,7 @@ public partial class MainWindow : Window
         Shell.MouseLeave += (_, _) => OnIslandMouseLeave();
 
         L1MusicStrip.MouseLeftButtonDown += (_, _) => OpenPanel("音乐");
+        L1MusicStrip.MouseRightButtonDown += (_, e) => { e.Handled = true; SnoozeIslandOnce(); };
         L2MediaSourceBadge.MouseLeftButtonDown += (_, _) => OpenPanel("音乐");
         L2LyricText.MouseLeftButtonDown += (_, _) => OpenPanel("音乐");
 
@@ -724,6 +725,7 @@ public partial class MainWindow : Window
         MusicBtn.Click += (_, _) => OpenPanel("音乐");
         ShelfBtn.Click += (_, _) => OpenPanel("暂存");
         NotificationBtn.Click += (_, _) => OpenPanel("消息");
+        SnoozeHideBtn.Click += (_, _) => SnoozeIslandOnce();
         ControlCenterBtn.Click += (_, _) => OpenPanel("控制");
         PanelPinButton.Click += (_, _) =>
         {
@@ -765,24 +767,35 @@ public partial class MainWindow : Window
                 OpenPanel("控制");
             }
         };
+        L1LiveStrip.MouseRightButtonDown += (_, e) => { e.Handled = true; SnoozeIslandOnce(); };
+        Shell.MouseRightButtonDown += (_, e) =>
+        {
+            if (_state == IslandState.L1)
+            {
+                e.Handled = true;
+                SnoozeIslandOnce();
+            }
+        };
 
         // Interactive Permission Approval Capsule buttons
         ApprovalAllowBtn.Click += (_, _) => ResolveExternalApproval("allow", "user_allowed");
         ApprovalDenyBtn.Click += (_, _) => ResolveExternalApproval("deny", "user_denied");
         ApprovalTextZone.MouseLeftButtonDown += (_, _) => SystemMonitorService.FocusProcessMainWindow(_externalApprovalSource);
 
-        // Email OTP Capsule Copy button
+        // Email OTP Capsule Copy & Close buttons
         OtpCopyBtn.Click += (_, _) =>
         {
             if (_activeOtpMail?.OtpCode is string code && !string.IsNullOrEmpty(code))
             {
                 CopyOtpToClipboardWithAutoClear(code);
                 OtpCopyBtnText.Text = "已复制";
-                _otpDismissTimer.Interval = TimeSpan.FromSeconds(1.4);
+                _otpDismissTimer.Interval = TimeSpan.FromSeconds(1.2);
                 _otpDismissTimer.Stop();
                 _otpDismissTimer.Start();
             }
         };
+        OtpCloseBtn.Click += (_, _) => DismissOtpCapsule();
+        OtpCapsuleHost.MouseRightButtonDown += (_, e) => { e.Handled = true; DismissOtpCapsule(); };
 
         // Smart Clipboard Micro-Action Capsule buttons
         SmartClipActionBtn.Click += async (_, _) => await ExecuteSmartClipActionAsync();
@@ -849,13 +862,33 @@ public partial class MainWindow : Window
         (_downloadState.IsActive || _isPomoRunning ||
          (!_config.Current.AutoHideEnabled && _config.Current.PrivacyIndicatorEnabled && (_privacyState.CameraActive || _privacyState.MicActive)));
 
+    /// <summary>
+    /// Single-session hide ("单次关闭"): hides the Island cleanly even while music or live activities are active,
+    /// without altering the user's persistent AutoHide setting. Automatically clears when the user summons the Island.
+    /// </summary>
+    private void SnoozeIslandOnce()
+    {
+        _sessionSnoozed = true;
+        _isPointerOver = false;
+        _leaveL2Timer.Stop();
+        if (_state == IslandState.L3)
+            ClosePanel();
+        if (_state != IslandState.L1)
+        {
+            _state = IslandState.L1;
+            ComputeAndAnimateState();
+        }
+        UpdateAutoHideVisibility();
+    }
+
     private void UpdateAutoHideVisibility()
     {
-        bool shouldHide = _config.Current.AutoHideEnabled &&
+        bool hideRequested = _sessionSnoozed || _config.Current.AutoHideEnabled;
+        bool blockedByLiveL1 = !_sessionSnoozed && (_mediaState.IsPlaying || HasL1LiveActivity());
+        bool shouldHide = hideRequested &&
                           _state == IslandState.L1 &&
                           !_isPointerOver &&
-                          !_mediaState.IsPlaying &&
-                          !HasL1LiveActivity() &&
+                          !blockedByLiveL1 &&
                           _activeMessage == null &&
                           _activeHwAlert == null &&
                           _externalApprovalTcs == null &&
@@ -1076,6 +1109,7 @@ public partial class MainWindow : Window
 
     private void SummonIsland(bool focusAiInput)
     {
+        _sessionSnoozed = false;
         _leaveL2Timer.Stop();
         _state = IslandState.L2;
         UpdateAutoHideVisibility();
@@ -2648,6 +2682,7 @@ public partial class MainWindow : Window
             _state = _isPointerOver ? IslandState.L2 : IslandState.L1;
             ComputeAndAnimateState();
         }
+        UpdateAutoHideVisibility();
     }
 
     private void HandleSmartClipboardText(string text)
@@ -2819,8 +2854,11 @@ public partial class MainWindow : Window
         };
 
         var menu = new WinForms.ContextMenuStrip();
-        menu.Items.Add("打开控制中心", null, (_, _) => Dispatcher.BeginInvoke(() => OpenPanel("控制")));
-        menu.Items.Add("外观与设置", null, (_, _) => Dispatcher.BeginInvoke(() => OpenPanel("设置")));
+        menu.Items.Add("打开控制中心", null, (_, _) => Dispatcher.BeginInvoke(() => { _sessionSnoozed = false; OpenPanel("控制"); }));
+        menu.Items.Add("外观与设置", null, (_, _) => Dispatcher.BeginInvoke(() => { _sessionSnoozed = false; OpenPanel("设置"); }));
+        menu.Items.Add(new WinForms.ToolStripSeparator());
+        menu.Items.Add("本次隐藏灵动岛（暂不打扰）", null, (_, _) => Dispatcher.BeginInvoke(SnoozeIslandOnce));
+        menu.Items.Add("恢复显示灵动岛", null, (_, _) => Dispatcher.BeginInvoke(() => { _sessionSnoozed = false; UpdateAutoHideVisibility(); SummonIsland(focusAiInput: false); }));
         menu.Items.Add(new WinForms.ToolStripSeparator());
         menu.Items.Add("退出 Island", null, (_, _) => Dispatcher.BeginInvoke(() => Application.Current.Shutdown()));
         _notifyIcon.ContextMenuStrip = menu;

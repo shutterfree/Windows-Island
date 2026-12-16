@@ -227,6 +227,7 @@ public partial class MainWindow
 
     private async void OpenPanel(string key)
     {
+        _sessionSnoozed = false;
         if (key == "媒体") key = "音乐";
         if (key == "桌面") key = _lastDesktopSubTab;
         if (key is "控制" or "消息" or "应用" or "天气") _lastDesktopSubTab = key;
@@ -598,14 +599,8 @@ public partial class MainWindow
         {
             var cfg = _config.Current;
 
-            // Gather Built-in Codex-grade Desktop + Edge/Chrome CDP Browser tools + External MCP tools
+            // Gather enabled external MCP Client tools (e.g. Playwright-MCP / Windows-MCP / Filesystem)
             var tools = new List<ToolDefinition>();
-            if (cfg.EnableBuiltInL3Control)
-            {
-                tools.AddRange(DesktopAutomationService.GetToolDefinitions());
-                tools.AddRange(BrowserAutomationService.GetToolDefinitions());
-            }
-
             var mcpTools = await _mcp.EnsureConnectedToolsAsync(cts.Token);
             if (mcpTools.Count > 0)
                 tools.AddRange(mcpTools);
@@ -620,13 +615,11 @@ public partial class MainWindow
                 tools,
                 confirmToolAsync: RequestToolApprovalOnUiAsync,
                 executeToolAsync: (name, args, ct) =>
-                    _mcp.HasTool(name) ? _mcp.CallToolAsync(name, args, ct) :
-                    BrowserAutomationService.IsBrowserTool(name) ? _browserAuto.ExecuteAsync(name, args, ct) :
-                    _desktopAuto.ExecuteAsync(name, args, ct),
+                    _mcp.HasTool(name)
+                        ? _mcp.CallToolAsync(name, args, ct)
+                        : Task.FromResult(new ToolExecutionResult($"未找到工具：{name}", IsError: true)),
                 describeTool: (name, args) =>
-                    _mcp.HasTool(name) ? _mcp.GetToolFriendlyName(name) :
-                    BrowserAutomationService.IsBrowserTool(name) ? _browserAuto.DescribeActionFriendly(name, args) :
-                    _desktopAuto.DescribeActionFriendly(name, args),
+                    _mcp.HasTool(name) ? _mcp.GetToolFriendlyName(name) : $"调用 {name}",
                 onDelta: delta =>
                 {
                     sb.Append(delta);
@@ -636,7 +629,6 @@ public partial class MainWindow
                     {
                         if (_state == IslandState.AiAgent)
                         {
-                            // Keep capsule while still running desktop tools; text shows immediately once back in L3
                             AiAgentStepText.Text = "正在生成回复…";
                         }
                         if (_aiLiveAnswerBlock != null)
@@ -669,8 +661,7 @@ public partial class MainWindow
                             EnterAiAgentCapsule(step, maxSteps, friendly);
                     });
                 },
-                token: cts.Token,
-                evaluateRisk: (name, args, risk) => _desktopAuto.EvaluateRisk(name, args, risk));
+                token: cts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -883,10 +874,10 @@ public partial class MainWindow
         if (_ai.History.Count == 0 && streamingUserPrompt == null)
         {
             var welcome = new StackPanel { Margin = new Thickness(2, 14, 2, 10) };
-            welcome.Children.Add(new TextBlock { Text = "Computer Use · 桌面与浏览器连续操控", Foreground = BrushTextPrimary, FontSize = 14, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 6) });
+            welcome.Children.Add(new TextBlock { Text = "AI 快捷问答 · 看屏幕 · MCP 扩展", Foreground = BrushTextPrimary, FontSize = 14, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 6) });
             welcome.Children.Add(new TextBlock
             {
-                Text = "• 桌面连操：自动扫描应用、按编号操作控件、最多 30 步连续完成任务\n• 浏览器操控：内置 Edge/Chrome CDP 引擎，直接打开网页、搜索、点链接、填表单\n• 纯文本模型兼容：即使 DeepSeek 也能靠编号控件树与 DOM 精准控电脑\n• 首次点「本次全程允许」后自动收起顶部脉冲胶囊，按 Esc 随时急停",
+                Text = "• 岛内提问调用下方配置的模型 API（支持连续多轮对话）\n• 点相机图标（左键全屏 / 右键框选）即可截屏识图提问\n• 如需控浏览器或控电脑，可在「设置 → AI · MCP」挂载开源 Playwright-MCP 或 Windows-MCP\n• Antigravity 等外部 AI 则是反向连入灵动岛 MCP Server，用来推送通知与审批弹窗",
                 Foreground = BrushTextSecondary,
                 FontSize = 11.8,
                 LineHeight = 20.5,
@@ -2104,16 +2095,27 @@ public partial class MainWindow
         quickChatRow.Children.Add(mailCfgBtn);
         PanelContent.Children.Add(quickChatRow);
 
-        // In-Island Mail Inbox section (QQ Mail / Gmail / IMAP + inline OTP quick copy!)
+        // In-Island Mail Inbox section (QQ Mail / Gmail / IMAP + inline OTP quick copy + delete/clear!)
         var emails = _mailMonitor.GetRecentEmails(8);
         if (emails.Count > 0)
         {
-            PanelContent.Children.Add(CreateSectionHeader($"邮箱收件箱 · {emails.Count}"));
+            var mailHdr = new Grid { Margin = new Thickness(4, 10, 4, 6) };
+            mailHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            mailHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            mailHdr.Children.Add(new TextBlock { Text = $"邮箱收件箱 · {emails.Count}", Foreground = BrushTextSecondary, FontSize = 11.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+            var clearMailBtn = new Button { Content = "清空", FontSize = 11, Padding = new Thickness(8, 2, 8, 2), MinHeight = 22, ToolTip = "清空岛内邮箱列表（不删除服务器原件）" };
+            clearMailBtn.Click += (_, _) => { _mailMonitor.ClearRecentEmails(); OpenPanel("消息"); };
+            Grid.SetColumn(clearMailBtn, 1);
+            mailHdr.Children.Add(clearMailBtn);
+            PanelContent.Children.Add(mailHdr);
+
             foreach (var mail in emails)
             {
+                var capturedMail = mail;
                 var mGrid = new Grid { Cursor = Cursors.Hand };
                 mGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 mGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                mGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 mGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
                 var mBadge = new Border
@@ -2162,13 +2164,32 @@ public partial class MainWindow
                 }
 
                 var mTime = CreateTabularValueText(mail.ReceivedAt.ToString("HH:mm"), 11, BrushTextSecondary, FontWeights.Normal);
-                mTime.VerticalAlignment = VerticalAlignment.Top;
+                mTime.VerticalAlignment = VerticalAlignment.Center;
+
+                var mDelBtn = new Button
+                {
+                    Style = (Style)FindResource("StatusIconButtonStyle"),
+                    Width = 24,
+                    Height = 24,
+                    Margin = new Thickness(4, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    ToolTip = "删除该条记录（不删邮箱原件）",
+                    Content = new TextBlock { Text = "\uE711", FontFamily = IconFontFamily, FontSize = 9.5, Foreground = BrushTextSecondary }
+                };
+                mDelBtn.Click += (_, e) =>
+                {
+                    e.Handled = true;
+                    _mailMonitor.DismissEmail(capturedMail.AccountId, capturedMail.Uid);
+                    OpenPanel("消息");
+                };
 
                 Grid.SetColumn(mText, 1);
                 Grid.SetColumn(mTime, 2);
+                Grid.SetColumn(mDelBtn, 3);
                 mGrid.Children.Add(mBadge);
                 mGrid.Children.Add(mText);
                 mGrid.Children.Add(mTime);
+                mGrid.Children.Add(mDelBtn);
 
                 string webUrl = MailMonitorService.GetWebmailUrl(mail.Provider);
                 mGrid.MouseLeftButtonDown += (_, _) => { try { Process.Start(new ProcessStartInfo(webUrl) { UseShellExecute = true }); } catch { } };
@@ -2188,7 +2209,15 @@ public partial class MainWindow
             PanelContent.Children.Add(CreateGlassCard(hintRow, new Thickness(12, 10, 12, 10)));
         }
 
-        PanelContent.Children.Add(CreateSectionHeader("微信 / QQ 与系统消息"));
+        var msgHdr = new Grid { Margin = new Thickness(4, 10, 4, 6) };
+        msgHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        msgHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        msgHdr.Children.Add(new TextBlock { Text = "微信 / QQ 与系统消息", Foreground = BrushTextSecondary, FontSize = 11.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        var clearMsgBtn = new Button { Content = "清空", FontSize = 11, Padding = new Thickness(8, 2, 8, 2), MinHeight = 22, ToolTip = "清空全部通知记录" };
+        clearMsgBtn.Click += async (_, _) => { await _messages.ClearAllMessagesAsync(); OpenPanel("消息"); };
+        Grid.SetColumn(clearMsgBtn, 1);
+        msgHdr.Children.Add(clearMsgBtn);
+        PanelContent.Children.Add(msgHdr);
 
         if (!hasAccess)
         {
@@ -2228,6 +2257,7 @@ public partial class MainWindow
             cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var badge = new Border
             {
@@ -2262,15 +2292,33 @@ public partial class MainWindow
             textStack.Children.Add(new TextBlock { Text = $"{msg.Sender}  ·  {msg.AppName}", Foreground = BrushTextSecondary, FontSize = 11.5, TextTrimming = TextTrimming.CharacterEllipsis });
             textStack.Children.Add(new TextBlock { Text = msg.Preview, Foreground = BrushTextPrimary, FontSize = 13, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) });
 
-            var timeLabel = new TextBlock { Text = msg.Timestamp.ToString("HH:mm"), Foreground = BrushTextSecondary, FontSize = 11, VerticalAlignment = VerticalAlignment.Top };
+            var timeLabel = new TextBlock { Text = msg.Timestamp.ToString("HH:mm"), Foreground = BrushTextSecondary, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
+            var captured = msg;
+            var delMsgBtn = new Button
+            {
+                Style = (Style)FindResource("StatusIconButtonStyle"),
+                Width = 24,
+                Height = 24,
+                Margin = new Thickness(4, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "删除该条通知",
+                Content = new TextBlock { Text = "\uE711", FontFamily = IconFontFamily, FontSize = 9.5, Foreground = BrushTextSecondary }
+            };
+            delMsgBtn.Click += (_, e) =>
+            {
+                e.Handled = true;
+                _messages.DismissMessage(captured);
+                OpenPanel("消息");
+            };
 
             Grid.SetColumn(textStack, 1);
             Grid.SetColumn(timeLabel, 2);
+            Grid.SetColumn(delMsgBtn, 3);
             cardGrid.Children.Add(badge);
             cardGrid.Children.Add(textStack);
             cardGrid.Children.Add(timeLabel);
+            cardGrid.Children.Add(delMsgBtn);
 
-            var captured = msg;
             cardGrid.MouseLeftButtonDown += (_, _) =>
             {
                 if (captured.Source is IslandMessageSource.WeChat or IslandMessageSource.QQ)
@@ -3259,9 +3307,12 @@ public partial class MainWindow
 
         srvStack.Children.Add(new TextBlock
         {
-            Text = _mcpServer.IsRunning ? "运行中 · 7 个灵动岛工具就绪（无需 Token）" : $"未运行 · {_mcpServer.LastError ?? "已关闭"}",
+            Text = _mcpServer.IsRunning
+                ? "运行中 · 8 个工具就绪（供 Antigravity / Cursor / Claude 向灵动岛推通知、弹窗审批与暂存文件）"
+                : $"未运行 · {_mcpServer.LastError ?? "已关闭"}",
             Foreground = _mcpServer.IsRunning ? BrushWeChat : BrushTextSecondary,
             FontSize = 10.8,
+            TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(2, 2, 0, 5)
         });
 
@@ -3303,7 +3354,7 @@ public partial class MainWindow
         PanelContent.Children.Add(CreateGlassCard(srvStack, new Thickness(13, 11, 13, 11)));
 
         // Card 2: AI Model API Configuration
-        PanelContent.Children.Add(CreateSectionHeader("AI 模型配置（支持连续对话与识图）"));
+        PanelContent.Children.Add(CreateSectionHeader("岛内对话模型 API（在灵动岛输入框提问时调用此配置）"));
         var aiStack = new StackPanel();
         var presetWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
         var urlBox = new TextBox { Text = _config.Current.AiApiBaseUrl, Height = 34, FontSize = 12, Margin = new Thickness(0, 0, 0, 8), ToolTip = "OpenAI 兼容 API Base URL" };
@@ -3350,30 +3401,9 @@ public partial class MainWindow
         aiStack.Children.Add(saveAiBtn);
         PanelContent.Children.Add(CreateGlassCard(aiStack, new Thickness(13, 11, 13, 11)));
 
-        // Card 3: Built-in Codex-grade Desktop + Browser CDP & External MCP Client
-        PanelContent.Children.Add(CreateSectionHeader("Computer Use 连续控电脑 · 浏览器 · MCP"));
+        // Card 3: External MCP Client (optional Playwright-MCP / Windows-MCP / Filesystem)
+        PanelContent.Children.Add(CreateSectionHeader("外部 MCP 客户端（可选：给岛内 AI 挂载开源工具）"));
         var mcpStack = new StackPanel();
-        mcpStack.Children.Add(CreateToggleRow("内置 Codex 级控电脑 + 浏览器 CDP（30步连操）", () => _config.Current.EnableBuiltInL3Control, v =>
-        {
-            _config.Current.EnableBuiltInL3Control = v;
-            _config.Save();
-        }, "\uE7F4", Color.FromRgb(96, 165, 250)));
-
-        var launchAiBrowserRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 8) };
-        var launchBrowserBtn = new Button { Content = "启动 AI 专用浏览器 (保留登录态)", FontSize = 11, Padding = new Thickness(10, 4.5, 10, 4.5) };
-        launchBrowserBtn.Click += async (_, _) =>
-        {
-            launchBrowserBtn.IsEnabled = false;
-            try
-            {
-                var (ok, msg) = await _browserAuto.EnsureDebugBrowserRunningAsync(CancellationToken.None);
-                ShowPanelInlineToast(msg);
-            }
-            catch (Exception ex) { ShowPanelInlineToast($"启动失败：{ex.Message}"); }
-            finally { launchBrowserBtn.IsEnabled = true; }
-        };
-        launchAiBrowserRow.Children.Add(launchBrowserBtn);
-        mcpStack.Children.Add(launchAiBrowserRow);
 
         var statuses = _mcp.GetServerStatuses();
         if (statuses.Count == 0)
@@ -3508,6 +3538,14 @@ public partial class MainWindow
             _config.Current.MailAutoCopyOtp = v;
             _config.Save();
         }, "\uE8D7", Color.FromRgb(10, 132, 255)));
+        optStack.Children.Add(new TextBlock
+        {
+            Text = "提示：个人版 Outlook / Hotmail 已停用 IMAP 密码登录；保持 Windows 新版 Outlook 桌面通知开启，微软「一次性代码」也会自动识别上岛。",
+            Foreground = BrushTextSecondary,
+            FontSize = 10.8,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(2, 4, 2, 2)
+        });
         PanelContent.Children.Add(CreateGlassCard(optStack, new Thickness(13, 8, 13, 8)));
 
         // Connected accounts list

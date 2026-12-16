@@ -2,9 +2,9 @@
 	<PropertyGroup>
 		<OutputType>WinExe</OutputType>
 		<TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
-		<Version>4.1.0</Version>
-		<AssemblyVersion>4.1.0.0</AssemblyVersion>
-		<FileVersion>4.1.0.0</FileVersion>
+		<Version>4.2.0</Version>
+		<AssemblyVersion>4.2.0.0</AssemblyVersion>
+		<FileVersion>4.2.0.0</FileVersion>
 		<Product>Windows Island</Product>
 		<Description>Native Windows Dynamic Island</Description>
 		<ApplicationIcon>favicon.ico</ApplicationIcon>

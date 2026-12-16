@@ -233,7 +233,7 @@ public sealed class IslandMcpServerService : IDisposable
                     {
                         protocolVersion = requestedProto,
                         capabilities = new { tools = new { listChanged = false } },
-                        serverInfo = new { name = "windows-island", version = "4.1.0" }
+                        serverInfo = new { name = "windows-island", version = "4.2.0" }
                     };
                     return (200, "OK", BuildRpcResult(idRaw!, result), $"Mcp-Session-Id: {sessionId}\r\n");
                 }
