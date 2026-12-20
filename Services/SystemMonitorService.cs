@@ -4,28 +4,20 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Management;
-using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Automation;
-using System.Windows.Media;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
 
 namespace Island.Services;
 
-public sealed record ActiveAppItem(string Name, string Path, IntPtr Hwnd, ImageSource? Icon);
-public sealed record InstalledAppItem(string Name, string Path);
 public sealed record PlaybackDeviceItem(string Id, string Name, string FullName, bool IsDefault);
 
 public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
 {
-    private const int GWL_EXSTYLE = -20;
-    private const int WS_EX_TOOLWINDOW = 0x00000080;
-    private const uint GW_OWNER = 4;
-    private const int SW_SHOW = 5;
     private const int SW_RESTORE = 9;
     private const uint SHERB_NOCONFIRMATION = 0x00000001;
 
@@ -42,10 +34,8 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
 
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc enumProc, IntPtr lParam);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
-    [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -61,6 +51,8 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
     private const uint KEYEVENTF_KEYUP = 0x0002;
     [DllImport("shell32.dll")] private static extern int SHQueryUserNotificationState(out QUERY_USER_NOTIFICATION_STATE pquns);
     [DllImport("shell32.dll")] private static extern int SHEmptyRecycleBin(IntPtr hwnd, string? pszRootPath, uint dwFlags);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool LockWorkStation();
+    [DllImport("powrprof.dll", SetLastError = true)] private static extern bool SetSuspendState(bool hibernate, bool forceCritical, bool disableWakeEvent);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CloseHandle(IntPtr hObject);
@@ -181,22 +173,20 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
         return false;
     }
 
-    private readonly IconCacheService _iconCache;
     private MMDeviceEnumerator? _deviceEnumerator;
     private MMDevice? _volumeDevice;
     private readonly object _audioLock = new();
     private double _lastVolume = -1;
-    private long _lastBytesReceived;
-    private DateTime _lastNetSampleTime = DateTime.MinValue;
+    private IReadOnlyList<PlaybackDeviceItem> _cachedPlaybackDevices = Array.Empty<PlaybackDeviceItem>();
+    private DateTime _playbackCacheUpdatedUtc = DateTime.MinValue;
     private CancellationTokenSource? _brightnessDebounceCts;
     private bool _disposed;
 
     public event Action<double>? VolumeChanged;
     public event Action<string>? DefaultAudioDeviceChanged;
 
-    public SystemMonitorService(IconCacheService iconCache)
+    public SystemMonitorService()
     {
-        _iconCache = iconCache;
     }
 
     public void StartAudioMonitoring()
@@ -209,6 +199,7 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
                 _deviceEnumerator ??= new MMDeviceEnumerator();
                 _deviceEnumerator.RegisterEndpointNotificationCallback(this);
                 AttachDefaultAudioEndpoint();
+                RefreshPlaybackDevicesCacheInternal(4);
             }
             catch { }
         }
@@ -279,46 +270,6 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
         }
     }
 
-    public string SampleDownloadSpeed()
-    {
-        try
-        {
-            long bytesReceived = 0;
-            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (ni.OperationalStatus == OperationalStatus.Up && ni.NetworkInterfaceType != NetworkInterfaceType.Loopback)
-                {
-                    bytesReceived += ni.GetIPStatistics().BytesReceived;
-                }
-            }
-
-            var now = DateTime.UtcNow;
-            if (_lastNetSampleTime == DateTime.MinValue || bytesReceived < _lastBytesReceived)
-            {
-                _lastBytesReceived = bytesReceived;
-                _lastNetSampleTime = now;
-                return "0K↓";
-            }
-
-            double seconds = Math.Max(0.5, (now - _lastNetSampleTime).TotalSeconds);
-            long bps = (long)((bytesReceived - _lastBytesReceived) / seconds);
-            _lastBytesReceived = bytesReceived;
-            _lastNetSampleTime = now;
-            return $"{FormatSpeed(bps)}↓";
-        }
-        catch
-        {
-            return "0K↓";
-        }
-    }
-
-    private static string FormatSpeed(long bytesPerSec)
-    {
-        if (bytesPerSec >= 1024 * 1024) return $"{bytesPerSec / 1024.0 / 1024.0:F1}M";
-        if (bytesPerSec >= 1024) return $"{bytesPerSec / 1024.0:F0}K";
-        return $"{bytesPerSec}B";
-    }
-
     public bool IsForegroundFullScreen(IntPtr selfHwnd)
     {
         try
@@ -367,118 +318,6 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
         catch { }
 
         return false;
-    }
-
-    public Task<List<ActiveAppItem>> GetTopActiveAppsAsync(IntPtr selfHwnd, IReadOnlyDictionary<string, int> launchCounts, int maxCount = 4)
-    {
-        var countsSnapshot = new Dictionary<string, int>(launchCounts, StringComparer.OrdinalIgnoreCase);
-        return Task.Run(() =>
-        {
-            var running = new List<(string Name, string Path, IntPtr Hwnd)>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            EnumWindows((hWnd, _) =>
-            {
-                if (hWnd == selfHwnd || !IsWindowVisible(hWnd) || GetWindow(hWnd, GW_OWNER) != IntPtr.Zero) return true;
-                if ((GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return true;
-
-                var sb = new StringBuilder(128);
-                if (GetWindowText(hWnd, sb, sb.Capacity) == 0) return true;
-
-                try
-                {
-                    GetWindowThreadProcessId(hWnd, out uint pid);
-                    using var proc = Process.GetProcessById((int)pid);
-                    string pName = proc.ProcessName;
-                    if (pName.Equals("explorer", StringComparison.OrdinalIgnoreCase) ||
-                        pName.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase) ||
-                        pName.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) ||
-                        pName.Equals("SearchApp", StringComparison.OrdinalIgnoreCase))
-                    {
-                        return true;
-                    }
-
-                    if (seen.Add(pName))
-                    {
-                        string path = TryGetProcessPathFast(pid);
-                        running.Add((pName, path, hWnd));
-                    }
-                }
-                catch { }
-                return true;
-            }, IntPtr.Zero);
-
-            var sorted = running
-                .OrderByDescending(x => countsSnapshot.TryGetValue(x.Name, out int c) ? c : 0)
-                .ToList();
-
-            if (sorted.Count < maxCount)
-            {
-                string pinnedPath = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
-                if (Directory.Exists(pinnedPath))
-                {
-                    try
-                    {
-                        var pinned = Directory.GetFiles(pinnedPath, "*.lnk")
-                            .Select(f => (Name: Path.GetFileNameWithoutExtension(f), Path: f))
-                            .OrderByDescending(x => countsSnapshot.TryGetValue(x.Name, out int c) ? c : 0);
-                        foreach (var p in pinned)
-                        {
-                            if (seen.Add(p.Name))
-                                sorted.Add((p.Name, p.Path, IntPtr.Zero));
-                            if (sorted.Count >= maxCount) break;
-                        }
-                    }
-                    catch { }
-                }
-            }
-
-            return sorted.Take(maxCount)
-                .Select(a => new ActiveAppItem(a.Name, a.Path, a.Hwnd, _iconCache.GetWindowIcon(a.Hwnd, a.Path)))
-                .ToList();
-        });
-    }
-
-    public static Task<List<InstalledAppItem>> ScanInstalledAppsAsync(CancellationToken token = default)
-    {
-        return Task.Run(() =>
-        {
-            var list = new List<InstalledAppItem>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            string[] dirs =
-            {
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu), "Programs"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs"),
-                Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory)
-            };
-
-            foreach (string dir in dirs)
-            {
-                if (token.IsCancellationRequested) break;
-                if (!Directory.Exists(dir)) continue;
-                try
-                {
-                    foreach (string f in Directory.EnumerateFiles(dir, "*.*", SearchOption.AllDirectories))
-                    {
-                        if (token.IsCancellationRequested) break;
-                        if (f.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) ||
-                            f.EndsWith(".url", StringComparison.OrdinalIgnoreCase) ||
-                            f.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                        {
-                            string name = Path.GetFileNameWithoutExtension(f);
-                            if (string.IsNullOrWhiteSpace(name) || name.StartsWith('.')) continue;
-                            if (seen.Add(name)) list.Add(new InstalledAppItem(name, f));
-                        }
-                    }
-                }
-                catch { }
-            }
-
-            return list.OrderBy(x => x.Name, StringComparer.CurrentCultureIgnoreCase).Take(120).ToList();
-        }, token);
     }
 
     public static void ActivateWindow(IntPtr hwnd)
@@ -755,43 +594,72 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
         int SetEndpointVisibility(string pszDeviceName, int bVisible);
     }
 
-    public static List<PlaybackDeviceItem> GetActivePlaybackDevices(int max = 4)
+    public IReadOnlyList<PlaybackDeviceItem> GetActivePlaybackDevices(int max = 4, bool forceRefresh = false)
+    {
+        lock (_audioLock)
+        {
+            if (!forceRefresh && _cachedPlaybackDevices.Count > 0 && (DateTime.UtcNow - _playbackCacheUpdatedUtc).TotalSeconds < 8.0)
+                return _cachedPlaybackDevices;
+
+            return RefreshPlaybackDevicesCacheInternal(max);
+        }
+    }
+
+    private IReadOnlyList<PlaybackDeviceItem> RefreshPlaybackDevicesCacheInternal(int max = 4)
     {
         var result = new List<PlaybackDeviceItem>();
         try
         {
-            using var enumerator = new MMDeviceEnumerator();
+            _deviceEnumerator ??= new MMDeviceEnumerator();
             string defaultId = "";
             try
             {
-                using var def = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                using var def = _deviceEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
                 defaultId = def?.ID ?? "";
             }
             catch { }
 
-            var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-            if (devices == null) return result;
-            foreach (var d in devices)
+            var devices = _deviceEnumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+            if (devices != null)
             {
-                try
+                foreach (var d in devices)
                 {
-                    string full = d.FriendlyName ?? "音频设备";
-                    string name = !string.IsNullOrWhiteSpace(d.DeviceFriendlyName) ? d.DeviceFriendlyName : full;
-                    result.Add(new PlaybackDeviceItem(d.ID, name, full, string.Equals(d.ID, defaultId, StringComparison.OrdinalIgnoreCase)));
-                    if (result.Count >= max) break;
-                }
-                catch { }
-                finally
-                {
-                    try { d.Dispose(); } catch { }
+                    try
+                    {
+                        string id = "";
+                        try { id = d.ID ?? ""; } catch { }
+                        if (string.IsNullOrEmpty(id)) continue;
+
+                        string full = "音频设备";
+                        try { if (!string.IsNullOrWhiteSpace(d.FriendlyName)) full = d.FriendlyName; } catch { }
+
+                        string name = full;
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(d.DeviceFriendlyName))
+                                name = d.DeviceFriendlyName;
+                        }
+                        catch { }
+
+                        result.Add(new PlaybackDeviceItem(id, name, full, string.Equals(id, defaultId, StringComparison.OrdinalIgnoreCase)));
+                        if (result.Count >= max) break;
+                    }
+                    catch { }
+                    finally
+                    {
+                        try { d.Dispose(); } catch { }
+                    }
                 }
             }
         }
         catch { }
+
+        _cachedPlaybackDevices = result;
+        _playbackCacheUpdatedUtc = DateTime.UtcNow;
         return result;
     }
 
-    public static bool SetDefaultPlaybackDevice(string deviceId)
+    public bool SetDefaultPlaybackDevice(string deviceId)
     {
         if (string.IsNullOrWhiteSpace(deviceId)) return false;
         try
@@ -800,12 +668,20 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
             policy.SetDefaultEndpoint(deviceId, 0); // eConsole
             policy.SetDefaultEndpoint(deviceId, 1); // eMultimedia
             policy.SetDefaultEndpoint(deviceId, 2); // eCommunications
+            lock (_audioLock)
+            {
+                _playbackCacheUpdatedUtc = DateTime.MinValue;
+                AttachDefaultAudioEndpoint();
+                RefreshPlaybackDevicesCacheInternal(4);
+            }
             return true;
         }
         catch { return false; }
     }
 
     public static bool EmptyRecycleBin() => SHEmptyRecycleBin(IntPtr.Zero, null, SHERB_NOCONFIRMATION) == 0;
+    public static bool LockScreen() => LockWorkStation();
+    public static bool SleepComputer() => SetSuspendState(false, false, false);
 
     public static Task<int> GetBrightnessAsync()
     {
@@ -854,6 +730,7 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
     {
         if (flow == DataFlow.Render && role == Role.Multimedia)
         {
+            _playbackCacheUpdatedUtc = DateTime.MinValue;
             Task.Run(() =>
             {
                 AttachDefaultAudioEndpoint();
@@ -861,6 +738,7 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
                 {
                     lock (_audioLock)
                     {
+                        RefreshPlaybackDevicesCacheInternal(4);
                         string? name = _volumeDevice?.FriendlyName;
                         if (!string.IsNullOrWhiteSpace(name))
                             DefaultAudioDeviceChanged?.Invoke(name);
@@ -870,9 +748,9 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
             });
         }
     }
-    void IMMNotificationClient.OnDeviceStateChanged(string deviceId, DeviceState newState) { }
-    void IMMNotificationClient.OnDeviceAdded(string pwstrDeviceId) { }
-    void IMMNotificationClient.OnDeviceRemoved(string deviceId) { }
+    void IMMNotificationClient.OnDeviceStateChanged(string deviceId, DeviceState newState) => _playbackCacheUpdatedUtc = DateTime.MinValue;
+    void IMMNotificationClient.OnDeviceAdded(string pwstrDeviceId) => _playbackCacheUpdatedUtc = DateTime.MinValue;
+    void IMMNotificationClient.OnDeviceRemoved(string deviceId) => _playbackCacheUpdatedUtc = DateTime.MinValue;
     void IMMNotificationClient.OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key) { }
 
     public void Dispose()

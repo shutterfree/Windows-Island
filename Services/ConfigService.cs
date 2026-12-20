@@ -51,6 +51,7 @@ public sealed class IslandConfig
     public string PreferredMonitor { get; set; } = "";
     public double TopOffsetPx { get; set; } = 4.0;
     public double HorizontalOffsetPx { get; set; } = 0.0;
+    public int HoverDelayMs { get; set; } = 180;
     public string AiApiBaseUrl { get; set; } = "https://api.openai.com/v1";
     public string AiApiKey { get; set; } = "";
     public string AiModel { get; set; } = "gpt-4o-mini";
@@ -155,17 +156,6 @@ public sealed class ConfigService
             }
             catch { }
         }
-    }
-
-    public void IncrementAppLaunch(string appName)
-    {
-        if (string.IsNullOrWhiteSpace(appName)) return;
-        lock (_saveLock)
-        {
-            Current.AppLaunchCounts.TryGetValue(appName, out int count);
-            Current.AppLaunchCounts[appName] = count + 1;
-        }
-        Save();
     }
 
     public bool CheckStartup()

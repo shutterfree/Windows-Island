@@ -47,7 +47,7 @@ public sealed class IslandMcpServerService : IDisposable
 
         new("island_open_panel",
             "唤出并打开 Windows 灵动岛的指定功能面板。",
-            """{"type":"object","properties":{"panel":{"type":"string","enum":["AI","音乐","暂存","控制","消息","应用","天气","设置"],"description":"要打开的面板名称"}},"required":["panel"]}"""),
+            """{"type":"object","properties":{"panel":{"type":"string","enum":["AI","音乐","暂存","控制","消息","天气","设置"],"description":"要打开的面板名称"}},"required":["panel"]}"""),
 
         new("island_media_control",
             "查询当前正在播放的音乐（网易云/QQ音乐/系统媒体）或控制播放/暂停/切歌。",
@@ -233,7 +233,7 @@ public sealed class IslandMcpServerService : IDisposable
                     {
                         protocolVersion = requestedProto,
                         capabilities = new { tools = new { listChanged = false } },
-                        serverInfo = new { name = "windows-island", version = "4.2.0" }
+                        serverInfo = new { name = "windows-island", version = "4.3.0" }
                     };
                     return (200, "OK", BuildRpcResult(idRaw!, result), $"Mcp-Session-Id: {sessionId}\r\n");
                 }

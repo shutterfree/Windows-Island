@@ -2,102 +2,103 @@
 
 # Windows Island · 灵动岛
 
-**专为中文桌面生态与 AI 协同深度打磨的 Windows 极简原生灵动岛（v4.2）**  
-*A minimalist, tactile Dynamic Island for Windows 10/11 — built with .NET 8, WPF, Native IMAP & Toast OTP, Single-Session Snooze, Privacy Micro-Peek, Smart Clipboard & Bi-Directional MCP.*
+**专为中文桌面生态与 AI 协同深度打磨的 Windows 原生灵动岛（v4.3）**  
+*A tactile, Apple HIG–crafted Dynamic Island for Windows 10/11 — built with .NET 8, WPF, Native IMAP & Toast OTP, Live Weather Vector Icons, Smart Drop Shelf, Privacy Micro-Peek & Bi-Directional MCP.*
 
 [![.NET](https://img.shields.io/badge/.NET-8.0-512BD4?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=flat-square&logo=windows)](https://www.microsoft.com/windows)
-[![Architecture](https://img.shields.io/badge/Arch-x64%20Standalone-success?style=flat-square)]()
+[![Release](https://img.shields.io/badge/Release-v4.3%20Standalone%20(~70%20MB)-success?style=flat-square)](https://github.com/shutterfree/Windows-Island/releases)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%202025--03--26-7C3AED?style=flat-square)](https://modelcontextprotocol.io/)
 [![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
 <br/>
 
-<img src="docs/images/ai-quick-bar.png" width="520" alt="悬停 AI 快捷提问与看屏幕"/>
+<img src="docs/images/hero-morph.gif" width="760" alt="Windows Island 灵动岛动效展示"/>
 <br/>
-<img src="docs/images/volume-hud.png" width="360" alt="独立紧凑音量调节 HUD 胶囊"/>
-<br/>
-<img src="docs/images/wechat-capsule.png" width="520" alt="微信轻打开专属胶囊"/>
-<br/>
-<img src="docs/images/music-wave.png" width="520" alt="60fps 音乐歌词与对称波形"/>
+<img src="docs/images/tri-state.gif" width="760" alt="L1 胶囊 / L2 快捷栏 / L3 展开面板三态丝滑切换"/>
 
 </div>
 
 ---
 
-## v4.2 核心更新
+## v4.3 核心更新
 
-- **单次隐藏 / 本次暂不打扰**：播放音乐或存在常驻实时活动时，**右键点击顶部胶囊**、点击悬停栏右上角 **眼睛图标** 或通过托盘菜单即可单次隐藏灵动岛（不改写自动隐藏设置）；鼠标碰顶边或按 `Alt + Space` 随时唤回。
-- **验证码引擎全面升级 + Outlook 零配置提取**：
-  - 完整识别微软 **「一次性代码 / 单次使用代码 / 安全代码 / single-use code」**（含跨行与 7 位数字）、Google `G-` 码、OpenAI `code is` 及字母数字码，自动过滤年份/账单/色值误报；
-  - 移除已失效的个人版 Outlook IMAP 密码预设，新增 **Windows 系统通知通道验证码提取**——电脑保持新版 Outlook 桌面通知开启，微软一次性代码零配置自动上岛并复制。
-- **邮箱与消息可控清理**：验证码胶囊新增 **`×` 关闭按钮**与右键秒关；「桌面 → 消息」中邮箱收件箱与系统通知均支持 **单条 `×` 删除** 与 **分区「清空」**（邮箱仅隐藏本地展示，绝不删服务器原件）。
-- **彻底修复微信 4.0 托盘唤醒白屏卡死**：改用 4 级原生托盘安全唤醒机制（可见主窗直唤 → 任务栏/托盘图标 UIA 触发 → 溢出托盘触发 → 快捷键兜底），杜绝白色空白卡死窗与重复多开，点击跳转后立即自动收起。
-- **架构精简瘦身**：移除脆弱的内置控电脑/控浏览器代码（减重 2,000+ 行），聚焦 **极简原生灵动岛 + 看屏幕问 AI + 双向 MCP 协同**（如需控浏览器/电脑，可通过 MCP 客户端按需挂载官方 `Playwright-MCP` 或 `Windows-MCP`）。
+- **Apple HIG 视觉与交互全面进化**：
+  - **L1 精简常驻仪表胶囊**：非自动隐藏态告别“空白黑条”，常驻展示等宽时间 + 多色矢量天气图标与温度 + 未读/暂存蓝微点；
+  - **5 层动态扩散柔影 & 顶部光学微高光**：阴影随 L1 → L3 高度平滑扩散，Win11 毛玻璃模式下 Bento 卡片具备通透层级，白底网页上依旧清晰锐利；
+  - **粘性二级分段导航 & 丝滑切页动效**：滚动页面时二级页签始终吸顶不消失，主/子标签切换加入 150ms 轻柔淡入上浮（遵循系统减弱动态效果）；
+  - **L2 内联微胶囊徽章**：消息与暂存数量改为 `[🔔 19]` 并排微胶囊，彻底消除数字角标遮挡图标；
+  - **AI 富文本渲染**：助手回复支持原生渲染 `**加粗**`、`` `行内代码` `` 与标题列表，告别原始星号与反引号。
+- **核心体验打磨与防误触**：
+  - **彻底修复拖动窗口误触暂存投递区**：引入 Win32 `GUI_INMOVESIZE` 窗口移动/缩放拦截与可见 Shell `SysDragImage` 顶部接近区校验，拖窗、拖浏览器标签页、选字均 **0 误触**，只有真正把文件拖向屏幕顶中灵动岛时才弹出投递区；
+  - **180ms 悬停防误触延迟（可调）+ 直接水平拖动**：划过浏览器顶部标签页不误触炸开，点击胶囊始终 0ms 瞬开；按住 L1/L2 空白处可直接左右拖动位置（±12px 自动磁吸居中）；
+  - **`Esc` 一键回 L1 + 托盘左键显隐 + 截图前自动收起**：按 `Esc` 稳定直接收起回 L1 不反弹；点击系统托盘图标左键一键显隐/唤出；点控制中心「截图」先自动收起面板再启动系统截图。
+- **架构重构与瘦身**：
+  - **移除冗余「应用」模块**：桌面二级栏精简为 **`控制中心 | 消息 | 天气`**，同时彻底清理后台窗口定时扫描；
+  - **重构控制中心与设置归属**：将 **电池电量胶囊、音量/亮度滑块、音频输出一键秒切（零延迟热缓存）、锁屏/睡眠/清空回收站、可复制内联翻译卡片** 统一归入「控制中心」；「设置」聚焦为 **`外观 | AI · MCP | 邮箱 | 通知与通用`** 4 页纯偏好，并在底部补齐「退出 Windows Island」；
+  - **天气升级**：全套纯 WPF 多色矢量天气图标（彻底杜绝雪花等缺字方框）、修复 `-0°` 负零显示、7 天预报全屏零裁切右对齐展示、新增每 30 分钟自动刷新与手动刷新按钮；
+  - **安装包瘦身 5 MB+**：裁剪多余卫星语言包并清理历史着色器死代码，独立单文件 `Island.exe` 从 `75.6 MB` 降至 **`70.5 MB`**。
 
 ---
 
-## 项目简介
+## 核心特性一览
 
-市面上大多数开源 Windows 灵动岛只适配了 Spotify 与标准 UWP 通知，在国内日常桌面环境下经常遇到**网易云没歌词进度、QQ 音乐不识别、微信 4.0 托盘后台不弹窗或乱报发件人、收验证码还要反复切邮箱、常驻顶部挡视线**等痛点。
-
-**Windows Island v4.2** 基于 **.NET 8 + WPF + Win32** 原生构建（零 WebView2 / Electron 套壳），遵循 **Apple Human Interface Guidelines (Dark Mode / Dynamic Island) + Windows 11 Fluent 2** 统一设计语言，融合克制触感微交互，将 **AI 协同审批、验证码收件箱、隐私防护、智能剪贴板、音乐歌词、文件暂存与微信/QQ 通知** 融为一体。
-
----
-
-## 核心特性
-
-### 1. 原生 IMAP 实时邮箱 + 系统通知双通道验证码提取
-- **主力覆盖 QQ 邮箱 / Gmail / 网易 163 / 阿里邮箱及任意 IMAP 服务器**：内置官方 `MailKit 5.1` 协议栈，自动识别系统代理与直连回退，支持 `IDLE` 长连接实时推送。
-- **Outlook 零配置兜底 + 微软「一次性代码」精准识别**：个人版 Outlook/Hotmail 开启 Windows 桌面通知即可通过系统通知通道自动提取微软「单次使用代码 / 一次性代码 / 安全代码」上岛。
-- **一键复制 & 可控清理**：支持自动复制并在 45 秒后自动清除剪贴板；胶囊支持 `×` 或右键关闭；「桌面 → 消息」支持单条删除与一键清空；所有授权码均经 Windows DPAPI 本地加密保存。
-
-### 2. 双向 MCP 协议 & 岛内交互式 AI 权限审批
+### 1. 双向 MCP 协议 & 岛内交互式 AI 权限审批
 - **对外当 MCP Server（外部 AI → 灵动岛）**：默认在 `http://127.0.0.1:47825/mcp` 暴露 8 个标准工具（`island_notify`、`island_request_approval`、`island_live_activity`、`island_stage_files`、`island_media_control`、`island_open_panel`、`island_get_status`、`island_set_theme`），在 **设置 → AI · MCP** 一键复制地址或 JSON 即可接入 **Antigravity / Cursor / Claude / Codex / Muse**。
-- **可选 Antigravity Hook 联动示例**：仓库内置脱敏示例 [examples/antigravity-hooks/](examples/antigravity-hooks/)，3 步即可开启「灵动岛内直接点允许/拒绝 AI 高危命令」与「任务完成前台静默播报」。
-- **岛内快捷问答 + 看屏幕识图 + 外部 MCP 客户端**：在灵动岛输入框直接调用自己配置的 OpenAI 兼容 API（支持全屏/框选截图提问）；兼容标准 `mcp_servers.json`（`stdio` 与 `HTTP/SSE`），内置 `Playwright-MCP`、`CursorTouch Windows-MCP`、`Filesystem` 一键模板，按需懒加载。
+- **可选 Antigravity Hook 联动示例**：仓库内置脱敏示例 [examples/antigravity-hooks/](examples/antigravity-hooks/)，3 步开启「灵动岛内直接点允许/拒绝 AI 高危命令」与「任务完成前台静默播报」。
+- **岛内快捷问答 + 看屏幕识图 + 外部 MCP 客户端**：在灵动岛输入框直接调用自己配置的 OpenAI 兼容 API（支持全屏/框选截图提问与富文本回复）；兼容标准 `mcp_servers.json`（`stdio` 与 `HTTP/SSE`），内置 `Playwright-MCP`、`CursorTouch Windows-MCP`、`Filesystem` 一键模板。
 
 <div align="center">
-  <img src="docs/images/ai-panel.png" width="480" alt="AI 连续对话与看屏幕面板"/>
+  <img src="docs/images/ai-approval.gif" width="680" alt="AI 权限请求直达灵动岛交互式审批"/>
+  <br/><br/>
+  <img src="docs/images/ai-quick-bar.png" width="520" alt="Win11 毛玻璃 L2 悬停快捷栏与并排微胶囊徽章"/>
 </div>
 
-### 3. 隐私微露胶囊、智能剪贴板与实时活动
-- **相机 / 麦克风隐私守护**：检测到摄像头或麦克风被程序调用时，弹出醒目提示胶囊；自动隐藏模式下在屏幕顶边露出 `58×20` 精致微露隐私胶囊（绿点=相机 / 橙点=麦克风），悬停快捷栏可一键静音麦克风。
-- **智能剪贴板胶囊（Smart Clipboard）**：
+### 2. 原生 IMAP 实时邮箱 + 系统通知双通道验证码提取
+- **主力覆盖 QQ 邮箱 / Gmail / 网易 163 / 阿里邮箱及任意 IMAP 服务器**：内置官方 `MailKit 5.1` 协议栈，自动识别系统代理与直连回退，支持 `IDLE` 长连接实时推送。
+- **Outlook 零配置兜底 + 微软「一次性代码」精准识别**：完整识别微软「一次性代码 / 单次使用代码 / 安全代码 / single-use code」、Google `G-` 码、OpenAI `code is` 等格式；个人版 Outlook/Hotmail 开启 Windows 桌面通知即可零配置自动提取上岛。
+- **一键复制 & 可控清理**：支持自动复制并在 45 秒后自动清除剪贴板；胶囊支持 `×` 或右键秒关；「桌面 → 消息」支持单条删除与一键清空；所有授权码经 Windows DPAPI 本地加密保存。
+
+<div align="center">
+  <img src="docs/images/otp-copy.gif" width="680" alt="邮件与系统通知验证码自动提取并一键复制"/>
+</div>
+
+### 3. 智能文件暂存岛（Drop Shelf）与智能剪贴板
+- **零误触全局文件拖拽感应**：从资源管理器或桌面把文件拖向屏幕顶部灵动岛时自动弹出 `340×76` 投递区，松手即暂存，支持单个或一键拖出全部到微信、QQ 与网页上传框（拖动窗口、浏览器标签页与选中文本绝不误触）。
+- **智能剪贴板微动作（Smart Clipboard）**：
   - 复制代码报错栈 → 一键发给 AI 诊断；
-  - 复制英文段落 → 一键中文翻译；
+  - 复制英文段落 → 翻译并在控制中心生成**可复制内联翻译卡片**；
   - 复制 `#HEX` / `rgb()` 颜色 → 色块预览与格式互转；
-  - 复制 URL 链接 → 离线生成原生二维码直接手机扫码。
-- **下载进度 & 快捷倒计时**：自动监听系统下载进度并在完成后自动入架暂存；控制中心提供 `5m / 15m / 25m` 一键倒计时，收起后在 L1 胶囊实时滚动剩余时间。
-
-### 4. 微信 4.0 / QQ 精准隐私轻弹胶囊 & 拖动文件暂存岛
-- **精准隐私轻弹 + 托盘直唤**：仅显示「发件人 + 发来 N 条微信消息」不暴露正文，4 秒自动收回；点击通过 4 级原生托盘安全机制直达后台微信 4.0 / QQ 主窗口（不白屏、不多开）并立即自动收起灵动岛；正在微信/QQ 前台聊天时自动静默不打扰。
-- **全局拖拽自动感应（Drop Shelf）**：桌面或资源管理器拖动文件瞬间自动弹出 `340×76` 投递区，松手即暂存，支持单个或一键拖出全部到微信、QQ 与网页上传框。
+  - 复制 URL 链接 → 离线生成原生二维码手机扫码直达。
 
 <div align="center">
-  <img src="docs/images/drop-zone.png" width="480" alt="拖动文件自动弹出投递区"/>
-  <br/>
-  <img src="docs/images/drop-shelf.png" width="480" alt="文件暂存架面板"/>
+  <img src="docs/images/drop-clipboard.gif" width="680" alt="文件拖拽暂存架与智能剪贴板微动作"/>
 </div>
 
-### 5. 网易云 + QQ 音乐双引擎、单次隐藏与截屏友好毛玻璃
-- **双引擎逐句歌词 & 60fps 频谱**：融合 SMTC、网易云 `cloudmusic.elog` 原生进度解析与 QQ 音乐歌词兜底；60fps 专辑主色调对称波形 + 256 点 Hann 窗真 FFT 28 柱频谱。
-- **自动隐藏 + 单次暂不打扰**：支持平常自动隐藏；放歌时右键 L1 胶囊或点悬停栏眼睛图标即可**单次隐藏**不挡画面，鼠标碰顶边或 `Alt + Space` 随时唤回。
-- **双原生视觉材质 + 全模式可截屏**：
-  - **纯黑深邃**：`#060608` 原生纯黑 + Live Activity 1px 顶部微光描边，待机接近 `0%` CPU；
-  - **Win11 毛玻璃**：后台 0.5× 高斯模糊 + `128×128` 亚克力微颗粒噪点 + 实时桌面亮度护眼调色；关闭「录屏/截屏时隐藏」后保持 `WDA_NONE`，系统截图、微信截图、Snipaste 与 OBS 均可完整采集，面板右上角支持 **📌 钉住**。
-- **5 标签极简导航 & 5 分页设置**：主导航精简为 **`AI` · `音乐` · `暂存` · `桌面` · `设置`**；「桌面」含 `控制中心 | 消息 | 应用 | 天气`（支持 IP 智能定位），「设置」含 **`外观` | `AI · MCP` | `邮箱` | `通知` | `系统`**。
+### 4. 微信 4.0 / QQ 精准隐私轻弹、双引擎音乐与隐私微露灯
+- **精准隐私轻弹 + 托盘安全唤醒**：仅显示「发件人 + 发来 N 条微信消息」不泄正文；点击通过 4 级原生托盘安全机制直达后台微信 4.0 / QQ 主窗口（无白屏卡死、不多开）并立即收起；前台聊天时自动静默不打扰。
+- **网易云 + QQ 音乐双引擎逐句歌词 & 60fps 频谱**：融合 SMTC、网易云 `cloudmusic.elog` 原生进度解析与 QQ 音乐歌词库；60fps 专辑主色调对称波形 + 256 点真 FFT 频谱。
+- **单次隐藏 / 暂不打扰 + 隐私微露胶囊**：听歌时右键顶部胶囊或点眼睛图标即可**单次隐藏**；麦克风或摄像头开启时自动弹出提醒，自动隐藏态在顶边露出精致隐私微露胶囊并支持一键闭麦。
 
 <div align="center">
-  <img src="docs/images/music-panel.png" width="45%" alt="Apple Music 风格音乐与歌词面板"/>
+  <img src="docs/images/wechat-music-privacy.gif" width="680" alt="微信隐私轻弹、音乐歌词波形与隐私微露灯"/>
+</div>
+
+### 5. Apple Bento 控制中心、7 天矢量天气与极简分组设置
+- **纯黑深邃** 与 **Win11 毛玻璃** 双原生材质，全模式支持系统截图、微信截图、Snipaste 与 OBS 完整采集，面板右上角支持 **📌 钉住**。
+- **桌面（3 粘性页签）**：`控制中心`（Wi-Fi/蓝牙、5/15/25/45m 番茄钟、截图/翻译、电量+音量/亮度+音频输出秒切、Spotlight 网页搜索、锁屏/睡眠/回收站）· `消息`（邮箱收件箱 + 微信/QQ/系统通知）· `天气`（IP 自动定位 + 30 分钟自动刷新 + 多色矢量 7 天预报）。
+- **设置（4 粘性页签）**：`外观`（材质、显隐、悬停防误触延迟、多屏与水平偏移）· `AI · MCP` · `邮箱` · `通知与通用`（含开机自启、剪贴板历史与退出应用）。
+
+<div align="center">
+  <img src="docs/images/control-center.png" width="46%" alt="v4.3 Apple Bento 控制中心与音频输出秒切"/>
   &nbsp;&nbsp;
-  <img src="docs/images/control-center.png" width="45%" alt="Apple Bento 控制中心"/>
+  <img src="docs/images/weather-panel.png" width="46%" alt="v4.3 Win11 毛玻璃 7 天多色矢量天气面板"/>
 </div>
 <br/>
 <div align="center">
-  <img src="docs/images/weather-panel.png" width="45%" alt="7日天气渐变温度条面板"/>
+  <img src="docs/images/ai-panel.png" width="46%" alt="v4.3 AI 快捷问答与多模态识图面板"/>
   &nbsp;&nbsp;
-  <img src="docs/images/settings-dark.png" width="45%" alt="极简分组设置面板"/>
+  <img src="docs/images/settings-dark.png" width="46%" alt="v4.3 粘性 4 页签极简分组设置与悬停防误触"/>
 </div>
 
 ---
@@ -105,7 +106,7 @@
 ## 快速开始
 
 ### 直接下载体验（推荐）
-前往右侧 **[Releases](https://github.com/shutterfree/Windows-Island/releases)** 下载最新版 **`Island.exe`**（v4.2 独立压缩单文件版，约 75 MB，**无需安装 .NET 运行时**，双击即可运行）。
+前往右侧 **[Releases](https://github.com/shutterfree/Windows-Island/releases)** 下载最新版 **`Island.exe`**（v4.3 独立压缩单文件版，约 **70.5 MB**，**无需安装 .NET 运行时**，双击即可运行）。
 
 ### 从源码编译
 
@@ -121,8 +122,8 @@ dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=
 ```
 
 > **使用小贴士**：
-> - **召唤与单次隐藏**：鼠标移至屏幕顶部正中或按 `Alt + Space` 随时唤出，`Ctrl + ,` 直达设置，按 `Esc` 收起；放歌不想被打扰时直接**右键点顶部胶囊**即可单次隐藏。
-> - **配置邮箱验证码**：打开 `设置 → 邮箱`，选择 QQ / Gmail / 163 预设填入 **16 位授权码 / 应用专用密码**（非登录密码）并点「测试连接」；Outlook 用户保持 Windows 桌面通知开启即可自动提取一次性代码。
+> - **召唤、拖拽与单次隐藏**：鼠标停靠顶边、点击托盘图标或按 `Alt + Space` 随时唤出，`Ctrl + ,` 直达设置，`Esc` 直接收起回 L1；按住 L1/L2 空白区可直接左右拖动；放歌不想被打扰时**右键点顶部胶囊**即可单次隐藏。
+> - **配置邮箱验证码**：打开 `设置 → 邮箱`，选择 QQ / Gmail / 163 / 阿里预设填入 **16 位授权码 / 应用专用密码**（非登录密码）并点「测试连接」；Outlook 用户保持 Windows 桌面通知开启即可自动提取一次性代码。
 > - **接入外部 AI（MCP / Hook）**：在 `设置 → AI · MCP` 复制 `http://127.0.0.1:47825/mcp` 配置到任意支持 MCP 的 AI 客户端；Antigravity 用户可按 [examples/antigravity-hooks/README.md](examples/antigravity-hooks/README.md) 开启岛内审批与任务完成播报。
 
 ---
@@ -131,15 +132,13 @@ dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=
 
 ```text
 Windows-Island/
-├── App.xaml / App.xaml.cs               # 单实例互斥锁、全局异常日志与共享 HttpClient
-├── MainWindow.xaml                      # 极简视觉树、审批/验证码/剪贴板/微露隐私胶囊与面板钉住/单次隐藏按钮
-├── MainWindow.xaml.cs                   # 弹簧状态机、自动隐藏、单次隐藏、Alt+Space 热键、截屏守护与双向 MCP 分发
-├── MainWindow.Panels.cs                 # 5 标签面板、5 分页设置、邮箱/消息管理、固定底栏对话与 256 点 FFT 频谱
+├── App.xaml / App.xaml.cs               # 单实例互斥锁、二次启动唤醒信号与全局异常日志
+├── MainWindow.xaml                      # 5 层动态阴影、顶光微折射、L1 仪表胶囊、粘性二级导航与交互胶囊
+├── MainWindow.xaml.cs                   # 弹簧状态机、悬停防误触、水平拖拽、窗拖防误触、托盘左键与双向 MCP
+├── MainWindow.Panels.cs                 # 5 主标签、粘性子导航、控制中心、7 天矢量天气、Markdown AI 对话与 4 页设置
 ├── Rendering/
-│   ├── BackdropCaptureService.cs        # 后台 0.5× 高斯模糊、实时亮度采样与瞬时无闪烁 WDA 截屏兼容
-│   ├── LiquidGlassShader.cs             # 运行时 HLSL 着色器辅助
-│   ├── DisplacementMapGenerator.cs      # 圆角 SDF 位移贴图生成
-│   └── SpringAnimator.cs                # 可打断二阶阻尼弹簧物理引擎
+│   ├── BackdropCaptureService.cs        # 后台 0.5× 高斯模糊、128×128 亚克力噪点、实时亮度护眼与无闪烁 WDA 截屏
+│   └── SpringAnimator.cs                # 可打断二阶阻尼弹簧物理引擎（60fps 零待机开销）
 ├── Services/
 │   ├── MailMonitorService.cs            # 官方 MailKit IMAP IDLE 实时邮箱监听、代理自适应与高精度验证码提取
 │   ├── PrivacyMonitorService.cs         # 系统 ConsentStore + WASAPI 相机/麦克风监听与一键静音
@@ -149,16 +148,16 @@ Windows-Island/
 │   ├── AiAssistantService.cs            # OpenAI 兼容流式对话、看屏幕识图与外部 MCP 工具调度
 │   ├── McpClientService.cs              # 标准 MCP Client（stdio + Streamable HTTP/SSE，按需懒加载）
 │   ├── ScreenVisionHelper.cs            # 全屏 / 框选高清截图辅助
-│   ├── MessageIslandService.cs          # 微信 4.0 / QQ 隐私监听、前台静默、系统通知验证码提取与消息清理
+│   ├── MessageIslandService.cs          # 微信 4.0 / QQ 隐私监听、权限热挂接、前台静默与系统通知验证码提取
 │   ├── MediaCoordinator.cs              # SMTC + 网易云 elog + QQ 音乐双引擎媒体总控
 │   ├── LyricsService.cs                 # 双源歌词调度、封面拉取与 LRC 解析
 │   ├── QQMusicLyrics.cs / Playback.cs   # QQ 音乐歌词接口与播控兜底
 │   ├── NetEaseLyrics.cs / LogReader.cs  # 网易云音乐歌词接口与原生日志进度解析
 │   ├── FileShelfService.cs              # 文件拖拽暂存架管理
 │   ├── HardwareAlertService.cs          # 电源、Caps Lock、蓝牙音频微提醒与全局 Esc 钩子
-│   ├── SystemMonitorService.cs          # 微信/QQ 4级托盘安全唤醒、截屏识别、原生 NAudio+COM 音频切换与网速采样
+│   ├── SystemMonitorService.cs          # 微信/QQ 4 级托盘唤醒、截屏识别、热缓存 NAudio+COM 音频切换与锁屏/睡眠
 │   ├── IconCacheService.cs              # Win32 异步图标提取与有界缓存
-│   └── ConfigService.cs                 # JSON 原子持久化与 DPAPI 凭据加密
+│   └── ConfigService.cs                 # JSON 原子持久化与 Windows DPAPI 凭据加密
 └── examples/
     └── antigravity-hooks/               # 可选 Antigravity Hook 联动示例（岛内权限审批 + 任务完成播报）
 ```
@@ -168,6 +167,6 @@ Windows-Island/
 ## 致谢与开源协议
 
 - **灵感与基础架构来源**：本项目基于并受启发于 [yyyy-c77/Windows-Island](https://github.com/yyyy-c77/Windows-Island) 进行深度重构、界面美化与功能扩展，特此致谢原作者！
-- **微交互灵感**：按压反馈与状态胶囊微交互部分受启发于 [csuyincs-creator/dawnui](https://github.com/csuyincs-creator/dawnui)，并结合 Apple HIG Dark Mode 与 Windows 11 Fluent 2 规范在纯原生 WPF 中独立重制。
+- **微交互灵感**：按压反馈与状态胶囊微交互部分受启发于 [csuyincs-creator/dawnui](https://github.com/csuyincs-creator/dawnui)，并结合 Apple Human Interface Guidelines (Dark Mode / Dynamic Island) 与 Windows 11 Fluent 2 规范在纯原生 WPF 中独立重制。
 - **第三方开源库**：使用了 `MailKit` / `MimeKit`、`NAudio`、`System.Management` 及网易云日志解码思路（参考自 [Coooookies/netease-cloudmusic-detector](https://github.com/Coooookies/netease-cloudmusic-detector)），完整声明保留于 [ThirdPartyNotices.txt](ThirdPartyNotices.txt)。
 - 本项目基于 **MIT License** 开源，欢迎提 Issue、PR 或点亮一颗 **Star** 支持！

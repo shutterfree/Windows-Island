@@ -413,6 +413,7 @@ public sealed class MessageIslandService : IDisposable
         {
             var listener = UserNotificationListener.Current;
             if (listener.GetAccessStatus() != UserNotificationListenerAccessStatus.Allowed) return;
+            if (!_listenerAttached) AttachNotificationListener(listener);
 
             var notifications = await listener.GetNotificationsAsync(NotificationKinds.Toast);
             EmitBadgeIfChanged(notifications.Count);
