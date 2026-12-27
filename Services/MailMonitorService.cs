@@ -35,12 +35,11 @@ public sealed record MailMessageItem(
 public sealed record MailAccountStatus(string AccountId, string Email, string Provider, bool Connected, string StatusText);
 
 /// <summary>
-/// Production-grade IMAP4rev1 + IDLE real-time push service powered by official MailKit & MimeKit.
-/// - Supports QQ Mail (imap.qq.com:993), Gmail (imap.gmail.com:993), 163 (with RFC 2971 ID), Outlook, and custom IMAP.
-/// - Smart Windows system proxy auto-detection (HttpProxyClient / Socks5Client) with automatic direct/proxy fallback.
-/// - O(1) recent-message fetch (instant even on 100,000+ email inboxes; never runs slow SEARCH ALL).
-/// - 12-minute IDLE heartbeat keepalive + automatic exponential-backoff reconnect.
-/// - Strips accidental spaces from Gmail 16-char App Passwords and shows clear Chinese diagnostics.
+/// Production-grade IMAP4rev1 + IDLE real-time push service powered by official MailKit & MimeKit (v4.4 hardened):
+/// - Fixes timeout OperationCanceledException terminating account loops permanently.
+/// - Persists LastSeenUid + UidValidity watermark and wakes immediately on Windows sleep/resume.
+/// - Fetches text/HTML MIME body parts only (skips large attachments via BodyStructure).
+/// - Tightened OTP cue + promo/date/order rejection to eliminate false positives.
 /// </summary>
 public sealed class MailMonitorService : IDisposable
 {
@@ -55,28 +54,35 @@ public sealed class MailMonitorService : IDisposable
     private static readonly Regex HtmlTagRegex = new(@"<[^>]+>", RegexOptions.Compiled);
     private static readonly Regex MultiSpaceRegex = new(@"\s+", RegexOptions.Compiled);
 
-    private static readonly Regex OtpCueRegex = new(
-        @"(验证码|校验码|动态码|安全码|登录码|确认码|激活码|一次性密码|一次性代码|单次使用代码|单次代码|安全代码|验证代码|登录代码|确认代码|动态代码|一次性验证码|访问代码|授权代码|短信码|口令|verification\s*code|security\s*code|login\s*code|sign[\s-]*in\s*code|single[\s-]*use\s*code|one[\s-]*time\s*(?:pass)?code|one[\s-]*time\s*password|passcode|access\s*code|\botp\b|\b2fa\b|auth(?:entication)?\s*code|confirm(?:ation)?\s*code|pin\s*code|\bcode\s*(?:is|:)\s*[\dA-Z])",
+    private static readonly Regex StrongOtpCueRegex = new(
+        @"(验证码|校验码|动态码|安全码|登录码|确认码|激活码|一次性密码|一次性代码|单次使用代码|单次代码|安全代码|验证代码|登录代码|确认代码|动态代码|一次性验证码|访问代码|授权代码|短信码|动态口令|verification\s*code|security\s*code|login\s*code|sign[\s-]*in\s*code|single[\s-]*use\s*code|one[\s-]*time\s*(?:pass)?code|one[\s-]*time\s*password|passcode|access\s*code|\botp\b|\b2fa\b|auth(?:entication)?\s*code|confirm(?:ation)?\s*code|pin\s*code)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex PromoOrOrderNoiseRegex = new(
+        @"(优惠码|优惠券|折扣码|兑换码|邀请码|推广码|礼券码|券码|核销码|取件码|订单号|运单号|快递单号|promo\s*code|coupon\s*code|discount\s*code|referral\s*code|voucher\s*code|gift\s*code|order\s*(?:number|id|#)|tracking\s*(?:number|code))",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex ExplicitCodeAfterCueRegex = new(
-        @"(?:验证码|校验码|动态码|安全码|登录码|确认码|激活码|一次性密码|一次性代码|单次使用代码|单次代码|安全代码|验证代码|登录代码|确认代码|动态代码|一次性验证码|访问代码|授权代码|single[\s-]*use\s*code|one[\s-]*time\s*(?:pass)?code|security\s*code|verification\s*code|login\s*code|sign[\s-]*in\s*code|access\s*code|code|otp|passcode|pin)\s*(?:为|是|如下|:|：|is|\s){0,6}[\s:：,.\[\(【「""'\*<>-]{0,18}(?:\bG-)?\b(\d{4,8}|\d{3}[\s-]\d{3}|[A-Z0-9]{6,8})\b",
+        @"(?:验证码|校验码|动态码|安全码|登录码|确认码|激活码|一次性密码|一次性代码|单次使用代码|单次代码|安全代码|验证代码|登录代码|确认代码|动态代码|一次性验证码|访问代码|授权代码|single[\s-]*use\s*code|one[\s-]*time\s*(?:pass)?code|security\s*code|verification\s*code|login\s*code|sign[\s-]*in\s*code|access\s*code|auth(?:entication)?\s*code|confirm(?:ation)?\s*code|otp|passcode|pin\s*code)\s*(?:为|是|如下|:|：|is|\s){0,6}[\s:：,.\[\(【「""'\*<>-]{0,18}(?:\bG-)?\b(\d{4,8}|\d{3}[\s-]\d{3}|[A-Z0-9]{6,8})\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex StandaloneDigitCodeRegex = new(
-        @"(?:(?<![A-Za-z0-9#/\.\-¥￥$])|\bG-)(\d{4,8}|\d{3}[\s-]\d{3})(?![A-Za-z0-9/\.\-%:：])",
+        @"(?:(?<![A-Za-z0-9#/\.\-¥￥$])|\bG-)(\d{4,8}|\d{3}[\s-]\d{3})(?![A-Za-z0-9/\.\-%:：年元块])",
         RegexOptions.Compiled);
 
     private readonly ConcurrentDictionary<string, MailAccountStatus> _statuses = new();
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeIdleWakeTokens = new();
     private readonly List<MailMessageItem> _recentEmails = new();
     private readonly HashSet<string> _dismissedMailKeys = new();
     private readonly object _mailLock = new();
     private CancellationTokenSource? _runCts;
+    private bool _powerSubscribed;
     private bool _disposed;
 
     public event Action<MailMessageItem>? EmailArrived;
     public event Action<MailMessageItem>? OtpArrived;
     public event Action<MailAccountStatus>? StatusChanged;
+    public event Action<string, uint, uint>? WatermarkUpdated;
 
     private static readonly object DiagLock = new();
     private static readonly string DiagLogPath = Path.Combine(
@@ -112,6 +118,26 @@ public sealed class MailMonitorService : IDisposable
     static MailMonitorService()
     {
         try { Encoding.RegisterProvider(CodePagesEncodingProvider.Instance); } catch { }
+    }
+
+    public MailMonitorService()
+    {
+        try
+        {
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            _powerSubscribed = true;
+        }
+        catch { }
+    }
+
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (_disposed || e.Mode != PowerModes.Resume) return;
+        // Wake all active IDLE loops immediately after system resume so offline OTPs arrive without waiting 12 min
+        foreach (var kv in _activeIdleWakeTokens)
+        {
+            try { kv.Value.Cancel(); } catch { }
+        }
     }
 
     public IReadOnlyList<MailMessageItem> GetRecentEmails(int max = 15)
@@ -165,12 +191,12 @@ public sealed class MailMonitorService : IDisposable
         try { _runCts?.Cancel(); } catch { }
         try { _runCts?.Dispose(); } catch { }
         _runCts = null;
+        _activeIdleWakeTokens.Clear();
         _statuses.Clear();
     }
 
     public static Task<(bool Ok, string Message)> TestConnectionAsync(string host, int port, string email, string password, CancellationToken ct)
     {
-        // Always run entirely on thread-pool to avoid any WPF SynchronizationContext blocking
         return Task.Run(async () =>
         {
             try
@@ -210,7 +236,8 @@ public sealed class MailMonitorService : IDisposable
             return;
         }
 
-        uint lastSeenUid = 0;
+        uint lastSeenUid = acc.LastSeenUid;
+        uint knownUidValidity = acc.UidValidity;
         int backoffSec = 5;
 
         while (!ct.IsCancellationRequested)
@@ -229,7 +256,13 @@ public sealed class MailMonitorService : IDisposable
                 string via = client.ProxyClient != null ? " · 代理" : "";
                 SetStatus(acc.Id, acc.Email, acc.Provider, true, $"已连接 · {modeLabel}{via}（{inbox.Count} 封）");
 
-                // O(1) initial seed: fetch latest 6 messages directly by sequence index (fast even on 100k+ mailboxes!)
+                uint currentValidity = inbox.UidValidity;
+                bool validityMismatch = knownUidValidity != 0 && currentValidity != 0 && knownUidValidity != currentValidity;
+                if (validityMismatch)
+                    lastSeenUid = 0;
+                knownUidValidity = currentValidity;
+
+                // O(1) initial seed on fresh setup/UIDVALIDITY reset; otherwise catch up offline arrivals since lastSeenUid
                 if (lastSeenUid == 0 && inbox.Count > 0)
                 {
                     int startIdx = Math.Max(0, inbox.Count - 6);
@@ -243,19 +276,26 @@ public sealed class MailMonitorService : IDisposable
                             var parsed = await FetchAndParseMessageAsync(inbox, acc, s.UniqueId, ct);
                             if (parsed != null) AddEmailToHistory(parsed);
                         }
+                        PublishWatermark(acc, lastSeenUid, knownUidValidity);
                     }
                 }
                 else if (lastSeenUid > 0)
                 {
-                    lastSeenUid = await FetchNewSinceUidAsync(inbox, acc, lastSeenUid, ct);
+                    uint updated = await FetchNewSinceUidAsync(inbox, acc, lastSeenUid, maxCatchUp: 15, ct);
+                    if (updated != lastSeenUid)
+                    {
+                        lastSeenUid = updated;
+                        PublishWatermark(acc, lastSeenUid, knownUidValidity);
+                    }
                 }
 
-                // Event-driven IDLE monitor loop with 12-minute keepalive renewal
+                // Event-driven IDLE monitor loop with 12-minute keepalive renewal + immediate wake on system resume
                 while (!ct.IsCancellationRequested && client.IsConnected)
                 {
                     if (supportsIdle)
                     {
                         using var doneCts = new CancellationTokenSource(TimeSpan.FromMinutes(12));
+                        _activeIdleWakeTokens[acc.Id] = doneCts;
                         bool countChanged = false;
                         void OnCountChanged(object? s, EventArgs e)
                         {
@@ -270,50 +310,59 @@ public sealed class MailMonitorService : IDisposable
                         }
                         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                         {
-                            // Expected: either CountChanged woke us up, or 12-minute keepalive expired
+                            // Expected: CountChanged, 12-minute keepalive, or system PowerModes.Resume woke us up
                         }
                         finally
                         {
                             inbox.CountChanged -= OnCountChanged;
+                            _activeIdleWakeTokens.TryRemove(acc.Id, out _);
                         }
 
                         if (ct.IsCancellationRequested) break;
-                        if (countChanged)
-                        {
-                            lastSeenUid = await FetchNewSinceUidAsync(inbox, acc, lastSeenUid, ct);
-                        }
-                        else
-                        {
+                        if (!countChanged)
                             await client.NoOpAsync(ct);
-                            lastSeenUid = await FetchNewSinceUidAsync(inbox, acc, lastSeenUid, ct);
+
+                        uint updated = await FetchNewSinceUidAsync(inbox, acc, lastSeenUid, maxCatchUp: 15, ct);
+                        if (updated != lastSeenUid)
+                        {
+                            lastSeenUid = updated;
+                            PublishWatermark(acc, lastSeenUid, knownUidValidity);
                         }
                     }
                     else
                     {
                         await Task.Delay(TimeSpan.FromSeconds(15), ct);
                         await client.NoOpAsync(ct);
-                        lastSeenUid = await FetchNewSinceUidAsync(inbox, acc, lastSeenUid, ct);
+                        uint updated = await FetchNewSinceUidAsync(inbox, acc, lastSeenUid, maxCatchUp: 15, ct);
+                        if (updated != lastSeenUid)
+                        {
+                            lastSeenUid = updated;
+                            PublishWatermark(acc, lastSeenUid, knownUidValidity);
+                        }
                     }
                 }
             }
-            catch (OperationCanceledException) { break; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
             catch (AuthenticationException ex)
             {
                 LogDiag($"[Loop] AUTH FAIL {acc.ImapHost}:{acc.ImapPort} ({acc.Email}): {ex.GetType().Name}: {ex.Message}");
                 string friendly = FormatAuthError(acc.ImapHost, ex.Message);
                 SetStatus(acc.Id, acc.Email, acc.Provider, false, friendly);
-                // Do not hammer server on auth failure (QQ Mail rate-limits rapid failed logins); wait 5 min before retry
                 try { await Task.Delay(TimeSpan.FromMinutes(5), ct).ConfigureAwait(false); } catch { break; }
             }
             catch (Exception ex)
             {
                 LogDiag($"[Loop] FAIL {acc.ImapHost}:{acc.ImapPort} ({acc.Email}): {ex.GetType().Name}: {ex.Message} | Inner={ex.InnerException?.GetType().Name}: {ex.InnerException?.Message}");
-                SetStatus(acc.Id, acc.Email, acc.Provider, false, $"连接失败：{FriendlyError(ex, acc.ImapHost)}");
+                SetStatus(acc.Id, acc.Email, acc.Provider, false, $"连接失败：{FriendlyError(ex, acc.ImapHost)}（{backoffSec}s 后重试）");
                 try { await Task.Delay(TimeSpan.FromSeconds(backoffSec), ct).ConfigureAwait(false); } catch { break; }
                 backoffSec = Math.Min(backoffSec * 2, 45);
             }
             finally
             {
+                _activeIdleWakeTokens.TryRemove(acc.Id, out _);
                 if (client != null)
                 {
                     try { if (client.IsConnected) await client.DisconnectAsync(true, CancellationToken.None); } catch { }
@@ -323,10 +372,16 @@ public sealed class MailMonitorService : IDisposable
         }
     }
 
+    private void PublishWatermark(EmailAccountConfig acc, uint lastSeenUid, uint uidValidity)
+    {
+        acc.LastSeenUid = lastSeenUid;
+        acc.UidValidity = uidValidity;
+        WatermarkUpdated?.Invoke(acc.Id, lastSeenUid, uidValidity);
+    }
+
     private static async Task<ImapClient> ConnectAndAuthenticateAsync(string host, int port, string email, string rawPassword, CancellationToken ct)
     {
         string cleanEmail = email.Trim();
-        // Strip accidental spaces from 16-char authorization codes / app passwords (QQ & Gmail)
         string cleanPass = (host.Contains("gmail.com", StringComparison.OrdinalIgnoreCase) ||
                             host.Contains("qq.com", StringComparison.OrdinalIgnoreCase))
             ? Regex.Replace(rawPassword, @"\s+", "")
@@ -335,9 +390,6 @@ public sealed class MailMonitorService : IDisposable
         bool isDomestic = IsDomesticImapHost(host);
         var (proxyEnabled, proxyClient) = await TryBuildSystemProxyClientAsync(ct).ConfigureAwait(false);
 
-        // Build ordered connection attempts:
-        // - Domestic (QQ / 163 / Aliyun): direct first, proxy fallback if available
-        // - Overseas (Gmail / Outlook): if system proxy is enabled, try proxy first then direct; otherwise direct first then proxy fallback
         var attempts = new List<IProxyClient?>();
         if (isDomestic)
         {
@@ -358,10 +410,11 @@ public sealed class MailMonitorService : IDisposable
         Exception? lastEx = null;
         foreach (var proxy in attempts)
         {
+            ct.ThrowIfCancellationRequested();
             var client = new ImapClient
             {
                 Timeout = 15000,
-                CheckCertificateRevocation = false, // Prevents 15s OCSP/CRL stalls on Windows behind proxies/firewalls
+                CheckCertificateRevocation = false,
                 ProxyClient = proxy
             };
             try
@@ -371,11 +424,6 @@ public sealed class MailMonitorService : IDisposable
                 connCts.CancelAfter(TimeSpan.FromSeconds(15));
 
                 await client.ConnectAsync(host, port, sslOpt, connCts.Token).ConfigureAwait(false);
-                // IMPORTANT: QQ Mail immediately drops the TCP socket after 1 failed SASL attempt.
-                // If multiple SASL mechanisms (PLAIN + LOGIN) remain enabled, MailKit silently catches the first
-                // AuthenticationException, tries the 2nd mechanism on the closed socket, and throws
-                // "The IMAP server has unexpectedly disconnected." masking the true server error!
-                // Using single-shot RFC 3501 LOGIN (or single PLAIN if LOGINDISABLED) avoids double-attempt drops.
                 if (!client.Capabilities.Contains(ImapCapability.LoginDisabled))
                 {
                     client.AuthenticationMechanisms.Clear();
@@ -391,7 +439,6 @@ public sealed class MailMonitorService : IDisposable
                 }
                 await client.AuthenticateAsync(cleanEmail, cleanPass, connCts.Token).ConfigureAwait(false);
 
-                // NetEase 163/126 requires RFC 2971 IMAP ID before opening INBOX
                 if (client.Capabilities.Contains(ImapCapability.Id) &&
                     (host.Contains("163.com", StringComparison.OrdinalIgnoreCase) || host.Contains("126.com", StringComparison.OrdinalIgnoreCase)))
                 {
@@ -400,7 +447,7 @@ public sealed class MailMonitorService : IDisposable
                         await client.IdentifyAsync(new ImapImplementation
                         {
                             Name = "WindowsIsland",
-                            Version = "4.2.0",
+                            Version = "4.4.0",
                             Vendor = "WindowsIsland"
                         }, connCts.Token).ConfigureAwait(false);
                     }
@@ -412,7 +459,13 @@ public sealed class MailMonitorService : IDisposable
             catch (AuthenticationException)
             {
                 client.Dispose();
-                throw; // Wrong password/auth-code won't be fixed by retrying proxy
+                throw;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                LogDiag($"[Attempt] {host}:{port} via={(proxy != null ? proxy.GetType().Name : "Direct")} -> Timeout (15s)");
+                lastEx = new TimeoutException($"连接 {host}:{port} 超时（15 秒）");
+                client.Dispose();
             }
             catch (Exception ex)
             {
@@ -445,7 +498,6 @@ public sealed class MailMonitorService : IDisposable
             string raw = (key.GetValue("ProxyServer") as string ?? "").Trim();
             if (string.IsNullOrEmpty(raw)) return (enabled, null);
 
-            // Handle formats like "127.0.0.1:17890", "http=127.0.0.1:7890;https=127.0.0.1:7890", "socks=127.0.0.1:10808"
             string? socksEntry = null;
             string? httpEntry = null;
             foreach (string part in raw.Split(';', StringSplitOptions.RemoveEmptyEntries))
@@ -500,7 +552,7 @@ public sealed class MailMonitorService : IDisposable
         return int.TryParse(clean[(colon + 1)..], out port) && port is > 0 and <= 65535;
     }
 
-    private async Task<uint> FetchNewSinceUidAsync(IMailFolder inbox, EmailAccountConfig acc, uint lastSeenUid, CancellationToken ct)
+    private async Task<uint> FetchNewSinceUidAsync(IMailFolder inbox, EmailAccountConfig acc, uint lastSeenUid, int maxCatchUp, CancellationToken ct)
     {
         IList<IMessageSummary> summaries;
         if (lastSeenUid > 0)
@@ -517,13 +569,23 @@ public sealed class MailMonitorService : IDisposable
             return lastSeenUid;
         }
 
-        foreach (var s in summaries.Where(x => x.UniqueId.IsValid && x.UniqueId.Id > lastSeenUid).OrderBy(x => x.UniqueId.Id))
+        var ordered = summaries
+            .Where(x => x.UniqueId.IsValid && x.UniqueId.Id > lastSeenUid)
+            .OrderBy(x => x.UniqueId.Id)
+            .ToList();
+
+        if (ordered.Count > maxCatchUp)
+            ordered = ordered.TakeLast(maxCatchUp).ToList();
+
+        foreach (var s in ordered)
         {
             lastSeenUid = s.UniqueId.Id;
             var item = await FetchAndParseMessageAsync(inbox, acc, s.UniqueId, ct);
             if (item == null) continue;
 
-            AddEmailToHistory(item);
+            bool isNew = AddEmailToHistory(item);
+            if (!isNew) continue;
+
             if (!string.IsNullOrEmpty(item.OtpCode))
                 OtpArrived?.Invoke(item);
             else
@@ -536,80 +598,155 @@ public sealed class MailMonitorService : IDisposable
     {
         try
         {
-            var msg = await inbox.GetMessageAsync(uid, ct);
-            string subject = string.IsNullOrWhiteSpace(msg.Subject) ? "(无主题)" : msg.Subject.Trim();
-            var firstFrom = msg.From.Mailboxes.FirstOrDefault();
-            string senderName = !string.IsNullOrWhiteSpace(firstFrom?.Name) ? firstFrom.Name.Trim() : (firstFrom?.Address ?? "未知发件人");
-            string senderAddr = firstFrom?.Address ?? "";
+            string subject = "(无主题)";
+            string senderName = "未知发件人";
+            string senderAddr = "";
+            string bodyText = "";
+            DateTime received = DateTime.Now;
 
-            string bodyText = !string.IsNullOrWhiteSpace(msg.TextBody)
-                ? msg.TextBody
-                : (!string.IsNullOrWhiteSpace(msg.HtmlBody) ? StripHtml(msg.HtmlBody) : "");
+            // Prefer lightweight Envelope + BodyStructure fetch so large attachments are NEVER downloaded into RAM
+            var metaList = await inbox.FetchAsync(new[] { uid },
+                MessageSummaryItems.Envelope | MessageSummaryItems.BodyStructure | MessageSummaryItems.InternalDate, ct);
+            var meta = metaList.FirstOrDefault();
+
+            if (meta?.Envelope != null)
+            {
+                if (!string.IsNullOrWhiteSpace(meta.Envelope.Subject))
+                    subject = meta.Envelope.Subject.Trim();
+                var firstFrom = meta.Envelope.From.Mailboxes.FirstOrDefault();
+                senderName = !string.IsNullOrWhiteSpace(firstFrom?.Name) ? firstFrom.Name.Trim() : (firstFrom?.Address ?? "未知发件人");
+                senderAddr = firstFrom?.Address ?? "";
+                if (meta.Envelope.Date.HasValue && meta.Envelope.Date.Value != DateTimeOffset.MinValue)
+                    received = meta.Envelope.Date.Value.LocalDateTime;
+                else if (meta.InternalDate.HasValue)
+                    received = meta.InternalDate.Value.LocalDateTime;
+
+                var textPartInfo = meta.TextBody;
+                var htmlPartInfo = meta.HtmlBody;
+
+                if (textPartInfo != null && textPartInfo.Octets <= 512 * 1024)
+                {
+                    if (await inbox.GetBodyPartAsync(uid, textPartInfo, ct) is TextPart tp && !string.IsNullOrWhiteSpace(tp.Text))
+                        bodyText = tp.Text;
+                }
+                if (string.IsNullOrWhiteSpace(bodyText) && htmlPartInfo != null && htmlPartInfo.Octets <= 512 * 1024)
+                {
+                    if (await inbox.GetBodyPartAsync(uid, htmlPartInfo, ct) is TextPart hp && !string.IsNullOrWhiteSpace(hp.Text))
+                        bodyText = StripHtml(hp.Text);
+                }
+            }
+            else
+            {
+                // Fallback for non-standard IMAP servers that omit BodyStructure
+                var msg = await inbox.GetMessageAsync(uid, ct);
+                subject = string.IsNullOrWhiteSpace(msg.Subject) ? "(无主题)" : msg.Subject.Trim();
+                var firstFrom = msg.From.Mailboxes.FirstOrDefault();
+                senderName = !string.IsNullOrWhiteSpace(firstFrom?.Name) ? firstFrom.Name.Trim() : (firstFrom?.Address ?? "未知发件人");
+                senderAddr = firstFrom?.Address ?? "";
+                bodyText = !string.IsNullOrWhiteSpace(msg.TextBody)
+                    ? msg.TextBody
+                    : (!string.IsNullOrWhiteSpace(msg.HtmlBody) ? StripHtml(msg.HtmlBody) : "");
+                if (msg.Date != DateTimeOffset.MinValue)
+                    received = msg.Date.LocalDateTime;
+            }
 
             string? otp = ExtractOtpCode(subject, bodyText);
             string preview = MultiSpaceRegex.Replace(bodyText, " ").Trim();
             if (preview.Length > 110) preview = preview[..110] + "…";
             if (string.IsNullOrWhiteSpace(preview)) preview = subject;
 
-            DateTime received = msg.Date != DateTimeOffset.MinValue ? msg.Date.LocalDateTime : DateTime.Now;
             return new MailMessageItem(acc.Id, acc.Email, acc.Provider, uid.Id, senderName, senderAddr, subject, preview, otp, received);
         }
+        catch (OperationCanceledException) { throw; }
         catch
         {
             return null;
         }
     }
 
-    private void AddEmailToHistory(MailMessageItem item)
+    private bool AddEmailToHistory(MailMessageItem item)
     {
         lock (_mailLock)
         {
-            if (_dismissedMailKeys.Contains($"{item.AccountId}:{item.Uid}")) return;
-            if (_recentEmails.Any(e => e.AccountId == item.AccountId && e.Uid == item.Uid)) return;
+            if (_dismissedMailKeys.Contains($"{item.AccountId}:{item.Uid}")) return false;
+            if (_recentEmails.Any(e => e.AccountId == item.AccountId && e.Uid == item.Uid)) return false;
             _recentEmails.Insert(0, item);
             if (_recentEmails.Count > 24)
                 _recentEmails.RemoveRange(24, _recentEmails.Count - 24);
+            return true;
         }
     }
 
     public static string? ExtractOtpCode(string subject, string body)
     {
         string combined = $"{subject}\n{body}";
-        if (!OtpCueRegex.IsMatch(combined)) return null;
+        bool hasStrongCue = StrongOtpCueRegex.IsMatch(combined);
+        if (!hasStrongCue) return null;
 
-        // Pass 1: Explicit code immediately (or across a newline) following a verification keyword
+        bool hasPromoNoise = PromoOrOrderNoiseRegex.IsMatch(combined);
+
+        // Pass 1: Explicit code tightly following a strong security/verification keyword
         foreach (Match m in ExplicitCodeAfterCueRegex.Matches(combined))
         {
             string candidate = NormalizeCode(m.Groups[1].Value);
-            if (IsPlausibleOtp(candidate)) return candidate;
+            if (IsPlausibleOtp(candidate, strictPromoContext: hasPromoNoise))
+                return candidate;
         }
 
-        // Pass 2: Standalone 4-8 digit code in subject first, then body
-        foreach (string zone in new[] { subject, body })
+        // If message contains promo/order noise and failed explicit cue proximity, do not guess random numbers
+        if (hasPromoNoise) return null;
+
+        // Pass 2: Standalone 4-8 digit code in subject first, then body (within ~120 chars of a strong cue for body)
+        foreach (Match m in StandaloneDigitCodeRegex.Matches(subject))
         {
-            foreach (Match m in StandaloneDigitCodeRegex.Matches(zone))
-            {
-                string candidate = NormalizeCode(m.Groups[1].Value);
-                if (IsPlausibleOtp(candidate)) return candidate;
-            }
+            string candidate = NormalizeCode(m.Groups[1].Value);
+            if (IsPlausibleOtp(candidate, strictPromoContext: false))
+                return candidate;
+        }
+
+        var cueMatches = StrongOtpCueRegex.Matches(body);
+        foreach (Match m in StandaloneDigitCodeRegex.Matches(body))
+        {
+            bool nearCue = StrongOtpCueRegex.IsMatch(subject) ||
+                           cueMatches.Cast<Match>().Any(cm => Math.Abs(m.Index - cm.Index) <= 120);
+            if (!nearCue) continue;
+            string candidate = NormalizeCode(m.Groups[1].Value);
+            if (IsPlausibleOtp(candidate, strictPromoContext: false))
+                return candidate;
         }
         return null;
     }
 
     private static string NormalizeCode(string raw) => raw.Replace(" ", "").Replace("-", "").Trim();
 
-    private static bool IsPlausibleOtp(string code)
+    private static bool IsPlausibleOtp(string code, bool strictPromoContext)
     {
         if (code.Length is < 4 or > 8) return false;
         if (!code.Any(char.IsDigit)) return false;
-        // Reject common English words that sneak into alphanumeric groups or hex-like lowercase
+
         if (code.Any(char.IsLetter))
         {
+            // In mixed marketing contexts, reject alphanumeric strings (e.g. SAVE2026) and allow pure digits only
+            if (strictPromoContext) return false;
             int digits = code.Count(char.IsDigit);
-            if (digits < 2) return false; // Real alphanumeric OTPs almost always contain >= 2 digits
+            if (digits < 2) return false;
             if (code.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) return false;
+            // Reject common coupon/promo patterns like SAVE20 / VIP888 (letters followed only by trailing digits)
+            if (Regex.IsMatch(code, @"^[A-Z]{3,}\d{2,3}$")) return false;
         }
+
+        // Reject 4-digit years (2020..2035)
         if (code.Length == 4 && int.TryParse(code, out int yr) && yr is >= 2020 and <= 2035) return false;
+
+        // Reject 8-digit calendar dates YYYYMMDD (e.g. 20261223)
+        if (code.Length == 8 && code.All(char.IsDigit) &&
+            int.TryParse(code[..4], out int y8) && y8 is >= 1990 and <= 2099 &&
+            int.TryParse(code.Substring(4, 2), out int m8) && m8 is >= 1 and <= 12 &&
+            int.TryParse(code.Substring(6, 2), out int d8) && d8 is >= 1 and <= 31)
+        {
+            return false;
+        }
+
         if (code.Distinct().Count() == 1 && code[0] == '0') return false;
         return true;
     }
@@ -633,7 +770,7 @@ public sealed class MailMonitorService : IDisposable
     private static string FriendlyError(Exception ex, string host)
     {
         if (ex is OperationCanceledException or TimeoutException)
-            return $"连接 {host} 超时（如为 Gmail 请确认代理已开启）";
+            return $"连接 {host} 超时（如为 Gmail 请检查网络或代理）";
         if (ex is SocketException se)
             return $"网络无法访问 {host} ({se.SocketErrorCode})";
         return ex.Message;
@@ -652,6 +789,11 @@ public sealed class MailMonitorService : IDisposable
     public void Dispose()
     {
         _disposed = true;
+        if (_powerSubscribed)
+        {
+            try { SystemEvents.PowerModeChanged -= OnPowerModeChanged; } catch { }
+            _powerSubscribed = false;
+        }
         Stop();
     }
 }

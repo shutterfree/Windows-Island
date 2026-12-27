@@ -9,9 +9,20 @@
 
 const fs = require('fs');
 const http = require('http');
+const path = require('path');
 
 const ISLAND_HOST = '127.0.0.1';
 const ISLAND_PORT = 47825;
+
+function readIslandToken() {
+  try {
+    const appData = process.env.APPDATA || '';
+    if (!appData) return '';
+    const tokenPath = path.join(appData, 'IslandWidget', 'mcp_token');
+    if (fs.existsSync(tokenPath)) return fs.readFileSync(tokenPath, 'utf8').trim();
+  } catch {}
+  return '';
+}
 
 const DENY_RULES = [
   {
@@ -70,6 +81,12 @@ function requestIslandApproval(title, detail, toolName, timeoutSec = 45) {
         timeout_sec: timeoutSec
       });
       const buf = Buffer.from(payload, 'utf8');
+      const token = readIslandToken();
+      const headers = {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': buf.length
+      };
+      if (token) headers['Authorization'] = `Bearer ${token}`;
       const req = http.request(
         {
           hostname: ISLAND_HOST,
@@ -77,10 +94,7 @@ function requestIslandApproval(title, detail, toolName, timeoutSec = 45) {
           path: '/api/approval',
           method: 'POST',
           timeout: (timeoutSec + 3) * 1000,
-          headers: {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Content-Length': buf.length
-          }
+          headers
         },
         (res) => {
           let body = '';

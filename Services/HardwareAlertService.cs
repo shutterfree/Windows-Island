@@ -1,9 +1,9 @@
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Media;
 using Microsoft.Win32;
-using WinForms = System.Windows.Forms;
 
 namespace Island.Services;
 
@@ -24,10 +24,10 @@ public sealed record HardwareAlertEvent(
     Color AccentColor);
 
 /// <summary>
-/// Zero-polling hardware micro-alert service:
-/// - Charging / Power plug & unplug via SystemEvents.PowerModeChanged
-/// - Caps Lock toggle via lightweight WH_KEYBOARD_LL hook (filters VK_CAPITAL only)
-/// - Bluetooth headset / default audio output switch via SystemMonitorService IMMNotificationClient
+/// Zero-polling hardware micro-alert service (v4.4 hardened):
+/// - Dispatches WH_KEYBOARD_LL events asynchronously via ThreadPool so CallNextHookEx returns in microseconds
+///   (prevents Windows LowLevelHooksTimeout silent unhook).
+/// - Deduplicates held-key CapsLock auto-repeat and properly unsubscribes DefaultAudioDeviceChanged on Dispose.
 /// </summary>
 public sealed class HardwareAlertService : IDisposable
 {
@@ -56,9 +56,12 @@ public sealed class HardwareAlertService : IDisposable
 
     private LowLevelKeyboardProc? _kbProc;
     private IntPtr _kbHook;
-    private WinForms.PowerLineStatus _lastPowerLine;
+    private SystemMonitorService? _sysMonitor;
+    private bool _lastAcOnline;
     private DateTime _lastAudioAlertUtc = DateTime.MinValue;
     private string _lastAudioDeviceName = "";
+    private bool? _lastCapsState;
+    private long _lastCapsTickMs;
     private bool _enabled = true;
     private bool _escapeMonitorActive;
     private bool _started;
@@ -102,12 +105,13 @@ public sealed class HardwareAlertService : IDisposable
         if (_started || _disposed) return;
         _started = true;
         _enabled = enabled;
-        _lastPowerLine = WinForms.SystemInformation.PowerStatus.PowerLineStatus;
+        _sysMonitor = sysMonitor;
+        _lastAcOnline = NativeDesktopUtil.GetPowerStatus().IsAcOnline;
 
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         sysMonitor.DefaultAudioDeviceChanged += OnAudioDeviceChanged;
 
-        if (_enabled)
+        if (_enabled || _escapeMonitorActive)
             InstallKeyboardHook();
     }
 
@@ -116,14 +120,14 @@ public sealed class HardwareAlertService : IDisposable
         if (!_enabled || _disposed || e.Mode != PowerModes.StatusChange) return;
         try
         {
-            var status = WinForms.SystemInformation.PowerStatus;
-            if (status.PowerLineStatus == _lastPowerLine) return;
-            _lastPowerLine = status.PowerLineStatus;
+            var status = NativeDesktopUtil.GetPowerStatus();
+            if (status.IsAcOnline == _lastAcOnline) return;
+            _lastAcOnline = status.IsAcOnline;
 
-            int pct = (int)Math.Round(Math.Clamp(status.BatteryLifePercent, 0f, 1f) * 100);
-            bool hasBattery = status.BatteryChargeStatus != WinForms.BatteryChargeStatus.NoSystemBattery;
+            int pct = Math.Max(0, status.BatteryPercent);
+            bool hasBattery = status.HasBattery;
 
-            if (status.PowerLineStatus == WinForms.PowerLineStatus.Online)
+            if (status.IsAcOnline)
             {
                 AlertRaised?.Invoke(new HardwareAlertEvent(
                     HardwareAlertKind.PowerPluggedIn,
@@ -132,7 +136,7 @@ public sealed class HardwareAlertService : IDisposable
                     hasBattery ? $"当前电量 {pct}%" : "外接电源已连接",
                     Color.FromRgb(48, 209, 88)));
             }
-            else if (status.PowerLineStatus == WinForms.PowerLineStatus.Offline)
+            else
             {
                 AlertRaised?.Invoke(new HardwareAlertEvent(
                     HardwareAlertKind.PowerUnplugged,
@@ -202,19 +206,29 @@ public sealed class HardwareAlertService : IDisposable
             int vkCode = Marshal.ReadInt32(lParam);
             if (vkCode == VK_ESCAPE && _escapeMonitorActive)
             {
-                GlobalEscapePressed?.Invoke();
+                var escHandler = GlobalEscapePressed;
+                if (escHandler != null)
+                    ThreadPool.QueueUserWorkItem(_ => { try { escHandler(); } catch { } });
             }
             else if (vkCode == VK_CAPITAL && _enabled)
             {
-                // Before the key finishes processing, low bit of GetKeyState reflects the state PRIOR to toggle;
-                // so the new state after this keydown is inverted.
                 bool willBeOn = (GetKeyState(VK_CAPITAL) & 1) == 0;
-                AlertRaised?.Invoke(new HardwareAlertEvent(
-                    willBeOn ? HardwareAlertKind.CapsLockOn : HardwareAlertKind.CapsLockOff,
-                    "\uE751",
-                    willBeOn ? "大写锁定 已开启" : "大写锁定 已关闭",
-                    willBeOn ? "CAPS LOCK ON" : "CAPS LOCK OFF",
-                    willBeOn ? Color.FromRgb(255, 255, 255) : Color.FromRgb(130, 138, 152)));
+                long nowMs = Environment.TickCount64;
+                // Deduplicate held-key auto-repeat bursts
+                if (_lastCapsState != willBeOn || nowMs - _lastCapsTickMs >= 160)
+                {
+                    _lastCapsState = willBeOn;
+                    _lastCapsTickMs = nowMs;
+                    var evt = new HardwareAlertEvent(
+                        willBeOn ? HardwareAlertKind.CapsLockOn : HardwareAlertKind.CapsLockOff,
+                        "\uE751",
+                        willBeOn ? "大写锁定 已开启" : "大写锁定 已关闭",
+                        willBeOn ? "CAPS LOCK ON" : "CAPS LOCK OFF",
+                        willBeOn ? Color.FromRgb(255, 255, 255) : Color.FromRgb(130, 138, 152));
+                    var alertHandler = AlertRaised;
+                    if (alertHandler != null)
+                        ThreadPool.QueueUserWorkItem(_ => { try { alertHandler(evt); } catch { } });
+                }
             }
         }
         return CallNextHookEx(_kbHook, nCode, wParam, lParam);
@@ -224,6 +238,11 @@ public sealed class HardwareAlertService : IDisposable
     {
         _disposed = true;
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        if (_sysMonitor != null)
+        {
+            try { _sysMonitor.DefaultAudioDeviceChanged -= OnAudioDeviceChanged; } catch { }
+            _sysMonitor = null;
+        }
         RemoveKeyboardHook();
     }
 }

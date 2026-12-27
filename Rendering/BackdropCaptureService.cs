@@ -49,9 +49,6 @@ public sealed class BackdropCaptureService : IDisposable
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
 
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmFlush();
-
     [DllImport("user32.dll")]
     private static extern IntPtr GetDC(IntPtr hWnd);
 
@@ -89,6 +86,9 @@ public sealed class BackdropCaptureService : IDisposable
 
     private byte[]? _workBufA;
     private byte[]? _workBufB;
+    private byte[]? _commitBufA;
+    private byte[]? _commitBufB;
+    private bool _useCommitBufA;
     private WriteableBitmap? _targetBitmap;
     private volatile bool _excludedFromCapture;
     private volatile bool _exclusionApiSupported = true;
@@ -123,21 +123,17 @@ public sealed class BackdropCaptureService : IDisposable
     public sealed record CaptureFrameResult(byte[] Pixels, int Width, int Height, double Luminance);
 
     /// <summary>
-    /// Captures, downsamples (0.5x logical), blurs (3-pass Gaussian ~sigma 6.53), and measures
-    /// perceived luminance of the active pill region completely off the UI thread.
-    /// When transientExcludeHwnd is non-zero (user disabled HideFromCapture so screenshots work),
-    /// briefly applies WDA_EXCLUDEFROMCAPTURE for 1 DWM frame (~10ms, zero visual flicker on screen)
-    /// and immediately restores WDA_NONE so screenshot/recording apps can always capture the Island.
+    /// Captures, downsamples (0.5x logical), blurs (3-pass Gaussian), and measures perceived luminance
+    /// purely off the UI thread with ZERO cross-thread SetWindowDisplayAffinity or DwmFlush calls.
+    /// Callers manage SetWindowDisplayAffinity strictly on the UI thread when needed.
     /// </summary>
     public async Task<CaptureFrameResult?> CaptureBackdropOffThreadAsync(
         int physX, int physY, int physW, int physH,
         int targetW, int targetH,
         double blurSigma,
-        Rect activeViewboxNormalized,
-        IntPtr transientExcludeHwnd = default)
+        Rect activeViewboxNormalized)
     {
-        if (_disposed || !_exclusionApiSupported) return null;
-        if (!_excludedFromCapture && transientExcludeHwnd == IntPtr.Zero) return null;
+        if (_disposed || !_exclusionApiSupported || !_excludedFromCapture) return null;
         if (Interlocked.CompareExchange(ref _captureInFlight, 1, 0) != 0) return null;
 
         try
@@ -157,19 +153,6 @@ public sealed class BackdropCaptureService : IDisposable
                     EnsureGdiBuffer(w, h);
                     if (_memDc == IntPtr.Zero || _dibBits == IntPtr.Zero) return null;
 
-                    bool usedTransient = false;
-                    if (!_excludedFromCapture && transientExcludeHwnd != IntPtr.Zero)
-                    {
-                        if (!SetWindowDisplayAffinity(transientExcludeHwnd, WDA_EXCLUDEFROMCAPTURE))
-                        {
-                            _exclusionApiSupported = false;
-                            return null;
-                        }
-                        usedTransient = true;
-                        // Wait 1 DWM vsync frame so DWM excludes the window from desktop capture (zero monitor flicker)
-                        try { DwmFlush(); } catch { Thread.Sleep(16); }
-                    }
-
                     IntPtr screenDc = IntPtr.Zero;
                     try
                     {
@@ -183,10 +166,6 @@ public sealed class BackdropCaptureService : IDisposable
                     {
                         if (screenDc != IntPtr.Zero)
                             ReleaseDC(IntPtr.Zero, screenDc);
-                        if (usedTransient)
-                        {
-                            try { SetWindowDisplayAffinity(transientExcludeHwnd, _excludedFromCapture ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE); } catch { }
-                        }
                     }
 
                     if (_workBufA == null || _workBufA.Length != totalBytes)
@@ -201,20 +180,31 @@ public sealed class BackdropCaptureService : IDisposable
                 // Measure perceived luminance directly behind the active pill/panel before blur
                 double luma = ComputeRegionLuminance(srcCopy, w, h, activeViewboxNormalized);
 
-                // Fast 3-pass separable sliding-window box blur tuned for silky Win11 Fluent Acrylic (~28-32px blur)
+                // Fast 3-pass separable sliding-window box blur tuned for silky Win11 Fluent Acrylic (zero extra per-pass copies)
                 double bufSigma = Math.Clamp(blurSigma * 0.5, 2.0, 16.0);
                 int r1 = Math.Clamp((int)Math.Round(bufSigma * 1.15), 2, 18);
                 int r2 = r1;
                 int r3 = Math.Max(2, r1 - 1);
 
                 byte[] temp = _workBufB!;
-                BoxBlurPass(srcCopy, temp, w, h, r1);
-                BoxBlurPass(temp, srcCopy, w, h, r2);
-                BoxBlurPass(srcCopy, temp, w, h, r3);
+                BoxBlurPassInPlace(srcCopy, temp, w, h, r1);
+                BoxBlurPassInPlace(srcCopy, temp, w, h, r2);
+                BoxBlurPassInPlace(srcCopy, temp, w, h, r3);
 
-                // Copy final blurred result to a clean array for UI thread WriteableBitmap upload
-                byte[] output = new byte[totalBytes];
-                Buffer.BlockCopy(temp, 0, output, 0, totalBytes);
+                // Alternate reusable double-buffered output arrays to avoid ~240KB LOH allocations every capture tick
+                byte[] output;
+                if (_useCommitBufA)
+                {
+                    if (_commitBufA == null || _commitBufA.Length != totalBytes) _commitBufA = new byte[totalBytes];
+                    output = _commitBufA;
+                }
+                else
+                {
+                    if (_commitBufB == null || _commitBufB.Length != totalBytes) _commitBufB = new byte[totalBytes];
+                    output = _commitBufB;
+                }
+                _useCommitBufA = !_useCommitBufA;
+                Buffer.BlockCopy(srcCopy, 0, output, 0, totalBytes);
 
                 LastBackdropLuminance = luma;
                 return new CaptureFrameResult(output, w, h, luma);
@@ -283,14 +273,15 @@ public sealed class BackdropCaptureService : IDisposable
     }
 
     /// <summary>
-    /// Single separable horizontal + vertical sliding-window box blur pass (O(1) per pixel, clamped edges = zero black bleed).
+    /// Single separable horizontal (buf->scratch) + vertical (scratch->buf) sliding-window box blur pass
+    /// (O(1) per pixel, clamped edges, zero redundant whole-frame copy).
     /// </summary>
-    private static void BoxBlurPass(byte[] src, byte[] dst, int width, int height, int radius)
+    private static void BoxBlurPassInPlace(byte[] buf, byte[] scratch, int width, int height, int radius)
     {
         int diam = radius * 2 + 1;
         int stride = width * 4;
 
-        // Horizontal pass: src -> dst
+        // Horizontal pass: buf -> scratch
         for (int y = 0; y < height; y++)
         {
             int row = y * stride;
@@ -300,33 +291,30 @@ public sealed class BackdropCaptureService : IDisposable
             {
                 int sx = Math.Clamp(dx, 0, width - 1);
                 int p = row + sx * 4;
-                sumB += src[p];
-                sumG += src[p + 1];
-                sumR += src[p + 2];
+                sumB += buf[p];
+                sumG += buf[p + 1];
+                sumR += buf[p + 2];
             }
 
             for (int x = 0; x < width; x++)
             {
                 int o = row + x * 4;
-                dst[o] = (byte)(sumB / diam);
-                dst[o + 1] = (byte)(sumG / diam);
-                dst[o + 2] = (byte)(sumR / diam);
-                dst[o + 3] = 255;
+                scratch[o] = (byte)(sumB / diam);
+                scratch[o + 1] = (byte)(sumG / diam);
+                scratch[o + 2] = (byte)(sumR / diam);
+                scratch[o + 3] = 255;
 
                 int addX = Math.Min(x + radius + 1, width - 1);
                 int remX = Math.Max(x - radius, 0);
                 int pAdd = row + addX * 4;
                 int pRem = row + remX * 4;
-                sumB += src[pAdd] - src[pRem];
-                sumG += src[pAdd + 1] - src[pRem + 1];
-                sumR += src[pAdd + 2] - src[pRem + 2];
+                sumB += buf[pAdd] - buf[pRem];
+                sumG += buf[pAdd + 1] - buf[pRem + 1];
+                sumR += buf[pAdd + 2] - buf[pRem + 2];
             }
         }
 
-        // Vertical pass: dst -> src, then copy back to dst? Even faster: swap directly into dst via column temp?
-        // To avoid allocating, write vertical pass back into src, then we swap caller args!
-        // Wait: caller expects result in dst, so do H: src->dst, then V: dst->src and copy?
-        // Actually let's do H: src->dst, then V: dst->src and copy src->dst (only 240KB, <0.05ms!).
+        // Vertical pass: scratch -> buf (result lands directly back in buf with zero extra BlockCopy)
         for (int x = 0; x < width; x++)
         {
             int colOff = x * 4;
@@ -336,30 +324,28 @@ public sealed class BackdropCaptureService : IDisposable
             {
                 int sy = Math.Clamp(dy, 0, height - 1);
                 int p = sy * stride + colOff;
-                sumB += dst[p];
-                sumG += dst[p + 1];
-                sumR += dst[p + 2];
+                sumB += scratch[p];
+                sumG += scratch[p + 1];
+                sumR += scratch[p + 2];
             }
 
             for (int y = 0; y < height; y++)
             {
                 int o = y * stride + colOff;
-                src[o] = (byte)(sumB / diam);
-                src[o + 1] = (byte)(sumG / diam);
-                src[o + 2] = (byte)(sumR / diam);
-                src[o + 3] = 255;
+                buf[o] = (byte)(sumB / diam);
+                buf[o + 1] = (byte)(sumG / diam);
+                buf[o + 2] = (byte)(sumR / diam);
+                buf[o + 3] = 255;
 
                 int addY = Math.Min(y + radius + 1, height - 1);
                 int remY = Math.Max(y - radius, 0);
                 int pAdd = addY * stride + colOff;
                 int pRem = remY * stride + colOff;
-                sumB += dst[pAdd] - dst[pRem];
-                sumG += dst[pAdd + 1] - dst[pRem + 1];
-                sumR += dst[pAdd + 2] - dst[pRem + 2];
+                sumB += scratch[pAdd] - scratch[pRem];
+                sumG += scratch[pAdd + 1] - scratch[pRem + 1];
+                sumR += scratch[pAdd + 2] - scratch[pRem + 2];
             }
         }
-
-        Buffer.BlockCopy(src, 0, dst, 0, stride * height);
     }
 
     private void EnsureGdiBuffer(int width, int height)
@@ -437,6 +423,8 @@ public sealed class BackdropCaptureService : IDisposable
         }
         _workBufA = null;
         _workBufB = null;
+        _commitBufA = null;
+        _commitBufB = null;
         _targetBitmap = null;
     }
 

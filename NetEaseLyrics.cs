@@ -14,48 +14,120 @@ namespace Island;
 internal static class NetEaseLyrics
 {
     private static readonly HttpClient Client = CreateClient();
-    private static readonly ConcurrentDictionary<string, string> Cache = new();
+    private static readonly ConcurrentDictionary<string, (string Text, DateTime CachedAtUtc)> Cache = new();
+    private static readonly TimeSpan NegativeCacheTtl = TimeSpan.FromMinutes(5);
+
     private static HttpClient CreateClient()
     {
         var client = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("Island/1.0");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Island/4.4");
         client.DefaultRequestHeaders.Referrer = new Uri("https://music.163.com/");
         return client;
     }
+
     private static string Normalize(string text) => Regex.Replace(text.ToLowerInvariant(), @"[\s\p{P}\p{S}]", "");
+
+    private static bool TryGetCached(string key, out string text)
+    {
+        if (Cache.TryGetValue(key, out var entry))
+        {
+            if (entry.Text.Length > 0 || (DateTime.UtcNow - entry.CachedAtUtc) < NegativeCacheTtl)
+            {
+                text = entry.Text;
+                return true;
+            }
+            Cache.TryRemove(key, out _);
+        }
+        text = "";
+        return false;
+    }
+
+    private static void SetCached(string key, string text)
+    {
+        if (Cache.Count >= 64)
+        {
+            foreach (var old in Cache.OrderBy(kv => kv.Value.CachedAtUtc).Take(24).Select(kv => kv.Key).ToList())
+                Cache.TryRemove(old, out _);
+        }
+        Cache[key] = (text, DateTime.UtcNow);
+    }
+
     public static async Task<string> FetchAsync(string title, string artist, CancellationToken token)
     {
+        if (string.IsNullOrWhiteSpace(title)) return "";
         string key = title + "\u001f" + artist;
-        if (Cache.TryGetValue(key, out var cached)) return cached;
+        if (TryGetCached(key, out var cached)) return cached;
+
         string query = Uri.EscapeDataString(title + " " + artist);
         using var search = JsonDocument.Parse(await Client.GetStringAsync($"https://music.163.com/api/search/get/web?s={query}&type=1&limit=12", token));
-        if (!search.RootElement.TryGetProperty("result", out var result) || !result.TryGetProperty("songs", out var songs)) return "";
+        if (!search.RootElement.TryGetProperty("result", out var result) ||
+            !result.TryGetProperty("songs", out var songs) ||
+            songs.ValueKind != JsonValueKind.Array)
+        {
+            SetCached(key, "");
+            return "";
+        }
+
+        string normTitle = Normalize(title);
+        string normArtist = Normalize(artist);
         long bestId = -1;
         int bestScore = -1;
         foreach (var song in songs.EnumerateArray())
         {
-            string name = song.GetProperty("name").GetString() ?? "";
-            if (Normalize(name) != Normalize(title)) continue;
-            var artists = song.TryGetProperty("artists", out var a) ? a : song.GetProperty("ar");
-            bool artistMatch = string.IsNullOrWhiteSpace(artist) || artists.EnumerateArray().Any(x => Normalize(artist).Contains(Normalize(x.GetProperty("name").GetString() ?? ""), StringComparison.Ordinal));
+            if (!song.TryGetProperty("name", out var nameEl)) continue;
+            string name = nameEl.GetString() ?? "";
+            if (Normalize(name) != normTitle) continue;
+
+            if (!song.TryGetProperty("id", out var idEl) || !idEl.TryGetInt64(out long songId)) continue;
+
+            bool artistMatch = string.IsNullOrWhiteSpace(normArtist);
+            if (!artistMatch)
+            {
+                JsonElement artistsEl = default;
+                bool hasArtists = (song.TryGetProperty("artists", out artistsEl) || song.TryGetProperty("ar", out artistsEl)) &&
+                                  artistsEl.ValueKind == JsonValueKind.Array;
+                if (hasArtists)
+                {
+                    artistMatch = artistsEl.EnumerateArray().Any(x =>
+                    {
+                        string aName = x.TryGetProperty("name", out var an) ? (an.GetString() ?? "") : "";
+                        string na = Normalize(aName);
+                        return na.Length > 0 && normArtist.Contains(na, StringComparison.Ordinal);
+                    });
+                }
+            }
+
             int score = artistMatch ? 100 : 0;
-            if (score > bestScore) { bestId = song.GetProperty("id").GetInt64(); bestScore = score; }
+            if (score > bestScore) { bestId = songId; bestScore = score; }
         }
-        // Do not silently attach another artist's recording to the current playback.
-        if (bestId < 0 || bestScore < 100) return "";
+
+        if (bestId < 0 || bestScore < 100)
+        {
+            SetCached(key, "");
+            return "";
+        }
+
         string text = await FetchByIdAsync(bestId, token);
-        if (text.Length > 0) { if (Cache.Count >= 32) Cache.Clear(); Cache[key] = text; }
+        SetCached(key, text);
         return text;
     }
+
     public static async Task<string> FetchByIdAsync(long songId, CancellationToken token)
     {
         string key = "id:" + songId;
-        if (Cache.TryGetValue(key, out var cached)) return cached;
+        if (TryGetCached(key, out var cached)) return cached;
+
         using var lyric = JsonDocument.Parse(await Client.GetStringAsync($"https://music.163.com/api/song/lyric?id={songId}&lv=1&kv=1&tv=-1", token));
-        string text = lyric.RootElement.TryGetProperty("lrc", out var lrc) && lrc.TryGetProperty("lyric", out var value) ? value.GetString() ?? "" : "";
-        if (text.Length > 0) { if (Cache.Count >= 32) Cache.Clear(); Cache[key] = text; }
+        string text = lyric.RootElement.TryGetProperty("lrc", out var lrc) &&
+                      lrc.ValueKind == JsonValueKind.Object &&
+                      lrc.TryGetProperty("lyric", out var value) &&
+                      value.ValueKind == JsonValueKind.String
+            ? value.GetString() ?? ""
+            : "";
+        SetCached(key, text);
         return text;
     }
+
     public static List<(TimeSpan Time, string Text)> Parse(string? text)
     {
         var output = new List<(TimeSpan Time, string Text)>();

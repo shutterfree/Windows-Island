@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -13,20 +14,36 @@ namespace Island.Services;
 public sealed record IslandMcpToolSchema(string Name, string Description, string InputSchemaJson);
 
 /// <summary>
-/// Lightweight, zero-dependency local MCP Streamable HTTP (2025-03-26) Server built on TcpListener (IPAddress.Loopback).
-/// Works without Administrator / netsh URLACL on every Windows 10/11 machine, 0% idle CPU.
-/// Exposes Windows-Island controls & live capsules to Antigravity, Cursor, Claude, and Codex at http://127.0.0.1:47825/mcp.
+/// Hardened, zero-dependency local MCP Streamable HTTP (2025-03-26) Server built on TcpListener (IPAddress.Loopback).
+/// Security & reliability guarantees (v4.4):
+/// - Loopback-only binding + strict Host allowlist (prevents DNS Rebinding).
+/// - Strict rejection of browser Origin headers (blocks cross-origin fetch/CSRF attacks).
+/// - Strict Content-Type: application/json enforcement on POST endpoints.
+/// - Optional (default-on for fresh installs) constant-time Bearer Token verification.
+/// - Bounded concurrent connections, real async read timeouts, strict Content-Length / chunked limits (413/400).
 /// </summary>
 public sealed class IslandMcpServerService : IDisposable
 {
     public const int DefaultPort = 47825;
-    public string EndpointUrl => $"http://127.0.0.1:{Port}/mcp";
+    public const int MaxHeaderBytes = 16 * 1024;
+    public const int MaxBodyBytes = 512 * 1024;
+    public const int MaxConcurrentConnections = 16;
+
+    private static readonly TimeSpan HeaderReadTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan BodyReadTimeout = TimeSpan.FromSeconds(15);
+
     public int Port { get; }
+    public int BoundPort { get; private set; }
+    public string EndpointUrl => $"http://127.0.0.1:{(BoundPort > 0 ? BoundPort : Port)}/mcp";
     public bool IsRunning => _listener != null && !_disposed;
+    public bool IsAuthRequired => _requireAuthTokenProvider?.Invoke() ?? false;
     public string? LastError { get; private set; }
 
     private readonly Func<string, JsonElement, Task<(string Text, bool IsError)>> _toolHandler;
     private readonly Func<JsonElement, CancellationToken, Task<(string Decision, string Reason)>>? _approvalHandler;
+    private readonly Func<string?>? _authTokenProvider;
+    private readonly Func<bool>? _requireAuthTokenProvider;
+    private readonly SemaphoreSlim _connectionSlots = new(MaxConcurrentConnections, MaxConcurrentConnections);
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     private volatile bool _disposed;
@@ -69,11 +86,16 @@ public sealed class IslandMcpServerService : IDisposable
     public IslandMcpServerService(
         Func<string, JsonElement, Task<(string Text, bool IsError)>> toolHandler,
         Func<JsonElement, CancellationToken, Task<(string Decision, string Reason)>>? approvalHandler = null,
-        int port = DefaultPort)
+        int port = DefaultPort,
+        Func<string?>? authTokenProvider = null,
+        Func<bool>? requireAuthTokenProvider = null)
     {
         _toolHandler = toolHandler;
         _approvalHandler = approvalHandler;
         Port = port;
+        BoundPort = port;
+        _authTokenProvider = authTokenProvider;
+        _requireAuthTokenProvider = requireAuthTokenProvider;
     }
 
     public bool Start()
@@ -84,6 +106,7 @@ public sealed class IslandMcpServerService : IDisposable
         {
             var listener = new TcpListener(IPAddress.Loopback, Port);
             listener.Start();
+            BoundPort = ((IPEndPoint)listener.LocalEndpoint).Port;
             _listener = listener;
             _cts = new CancellationTokenSource();
             _ = Task.Run(() => AcceptLoopAsync(listener, _cts.Token));
@@ -92,6 +115,7 @@ public sealed class IslandMcpServerService : IDisposable
         catch (Exception ex)
         {
             LastError = ex.Message;
+            App.LogDiag("McpServer.Start", ex.Message);
             return false;
         }
     }
@@ -112,11 +136,32 @@ public sealed class IslandMcpServerService : IDisposable
             try
             {
                 var client = await listener.AcceptTcpClientAsync(token);
-                _ = Task.Run(() => HandleClientAsync(client, token), token);
+                if (!_connectionSlots.Wait(0))
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        using (client)
+                        {
+                            try
+                            {
+                                using var s = client.GetStream();
+                                await WriteHttpResponseAsync(s, 503, "Service Unavailable", """{"error":"Too many concurrent requests"}""", token);
+                            }
+                            catch { }
+                        }
+                    });
+                    continue;
+                }
+
+                _ = Task.Run(async () =>
+                {
+                    try { await HandleClientAsync(client, token); }
+                    finally { _connectionSlots.Release(); }
+                }, token);
             }
             catch (OperationCanceledException) { break; }
             catch (ObjectDisposedException) { break; }
-            catch { }
+            catch (Exception ex) { App.LogDiag("McpServer.Accept", ex.Message); }
         }
     }
 
@@ -124,77 +169,178 @@ public sealed class IslandMcpServerService : IDisposable
     {
         using (client)
         {
-            client.ReceiveTimeout = 10000;
-            client.SendTimeout = 10000;
             using var stream = client.GetStream();
+            var parse = await ReadHttpRequestAsync(stream, token);
+            if (parse.ErrorStatusCode.HasValue)
+            {
+                try
+                {
+                    await WriteHttpResponseAsync(stream, parse.ErrorStatusCode.Value, parse.ErrorReason ?? "Bad Request",
+                        JsonSerializer.Serialize(new { error = parse.ErrorMessage ?? "Invalid HTTP request" }), token);
+                }
+                catch { }
+                return;
+            }
+            if (parse.Request == null) return;
+            var req = parse.Request;
 
-            var req = await ReadHttpRequestAsync(stream, token);
-            if (req == null) return;
+            // 1. Strict Host validation (prevents DNS Rebinding)
+            if (!IsAllowedHostHeader(req.Host, BoundPort))
+            {
+                await WriteHttpResponseAsync(stream, 403, "Forbidden", """{"error":"Invalid Host header"}""", token);
+                return;
+            }
+
+            // 2. Reject any browser Origin header (blocks cross-origin fetch/CSRF from webpages)
+            if (!string.IsNullOrWhiteSpace(req.Origin))
+            {
+                await WriteHttpResponseAsync(stream, 403, "Forbidden", """{"error":"Cross-origin requests are not allowed"}""", token);
+                return;
+            }
 
             string path = req.Path.Split('?')[0].TrimEnd('/');
             if (req.Method == "OPTIONS")
             {
-                await WriteHttpResponseAsync(stream, 204, "No Content", "", extraHeaders: "Allow: POST, GET, DELETE, OPTIONS\r\n");
+                await WriteHttpResponseAsync(stream, 204, "No Content", "", token, extraHeaders: "Allow: POST, GET, DELETE, OPTIONS\r\n");
                 return;
             }
 
             if (path == "/health")
             {
-                await WriteHttpResponseAsync(stream, 200, "OK", """{"status":"ok","server":"windows-island","mcp":"/mcp","approval":"/api/approval"}""");
+                if (req.Method != "GET")
+                {
+                    await WriteHttpResponseAsync(stream, 405, "Method Not Allowed", "", token, extraHeaders: "Allow: GET\r\n");
+                    return;
+                }
+                string healthJson = JsonSerializer.Serialize(new
+                {
+                    status = "ok",
+                    server = "windows-island",
+                    authRequired = IsAuthRequired
+                });
+                await WriteHttpResponseAsync(stream, 200, "OK", healthJson, token);
                 return;
             }
 
-            if (string.Equals(path, "/api/approval", StringComparison.OrdinalIgnoreCase) && req.Method == "POST")
+            // 3. Bearer Token verification (when enabled) for /mcp and /api/approval
+            if (IsAuthRequired)
             {
-                if (_approvalHandler == null)
+                string? expectedToken = _authTokenProvider?.Invoke();
+                if (!VerifyBearerToken(req.Authorization, expectedToken))
                 {
-                    await WriteHttpResponseAsync(stream, 200, "OK", """{"decision":"fallback","reason":"approval handler unavailable"}""");
+                    await WriteHttpResponseAsync(stream, 401, "Unauthorized", """{"error":"Missing or invalid Bearer token"}""",
+                        token, extraHeaders: "WWW-Authenticate: Bearer realm=\"windows-island\"\r\n");
                     return;
                 }
-                client.ReceiveTimeout = 65000;
-                client.SendTimeout = 65000;
+            }
+
+            if (string.Equals(path, "/api/approval", StringComparison.OrdinalIgnoreCase))
+            {
+                if (req.Method != "POST")
+                {
+                    await WriteHttpResponseAsync(stream, 405, "Method Not Allowed", "", token, extraHeaders: "Allow: POST\r\n");
+                    return;
+                }
+                if (!IsJsonContentType(req.ContentType))
+                {
+                    await WriteHttpResponseAsync(stream, 415, "Unsupported Media Type", """{"error":"Content-Type must be application/json"}""", token);
+                    return;
+                }
+                if (_approvalHandler == null)
+                {
+                    await WriteHttpResponseAsync(stream, 200, "OK", """{"decision":"fallback","reason":"approval handler unavailable"}""", token);
+                    return;
+                }
                 try
                 {
                     using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(req.Body) ? "{}" : req.Body);
                     var (decision, reason) = await _approvalHandler(doc.RootElement.Clone(), token);
                     string respJson = JsonSerializer.Serialize(new { decision, reason });
-                    await WriteHttpResponseAsync(stream, 200, "OK", respJson);
+                    await WriteHttpResponseAsync(stream, 200, "OK", respJson, token);
+                }
+                catch (JsonException)
+                {
+                    await WriteHttpResponseAsync(stream, 400, "Bad Request", """{"decision":"fallback","reason":"invalid_json"}""", token);
                 }
                 catch (Exception ex)
                 {
-                    string errJson = JsonSerializer.Serialize(new { decision = "fallback", reason = ex.Message });
-                    await WriteHttpResponseAsync(stream, 200, "OK", errJson);
+                    App.LogDiag("McpServer.Approval", ex.Message);
+                    await WriteHttpResponseAsync(stream, 200, "OK", """{"decision":"fallback","reason":"approval_error"}""", token);
                 }
                 return;
             }
 
             if (!string.Equals(path, "/mcp", StringComparison.OrdinalIgnoreCase))
             {
-                await WriteHttpResponseAsync(stream, 404, "Not Found", """{"error":"Use POST /mcp for MCP Streamable HTTP"}""");
+                await WriteHttpResponseAsync(stream, 404, "Not Found", """{"error":"Not Found"}""", token);
                 return;
             }
 
             if (req.Method == "GET")
             {
-                // Valid Streamable HTTP stateless server response when server-initiated SSE stream is not offered
-                await WriteHttpResponseAsync(stream, 405, "Method Not Allowed", "", extraHeaders: "Allow: POST, DELETE, OPTIONS\r\n");
+                await WriteHttpResponseAsync(stream, 405, "Method Not Allowed", "", token, extraHeaders: "Allow: POST, DELETE, OPTIONS\r\n");
                 return;
             }
 
             if (req.Method == "DELETE")
             {
-                await WriteHttpResponseAsync(stream, 200, "OK", """{"closed":true}""");
+                await WriteHttpResponseAsync(stream, 200, "OK", """{"closed":true}""", token);
                 return;
             }
 
             if (req.Method != "POST")
             {
-                await WriteHttpResponseAsync(stream, 405, "Method Not Allowed", "");
+                await WriteHttpResponseAsync(stream, 405, "Method Not Allowed", "", token, extraHeaders: "Allow: POST, DELETE, OPTIONS\r\n");
+                return;
+            }
+
+            if (!IsJsonContentType(req.ContentType))
+            {
+                await WriteHttpResponseAsync(stream, 415, "Unsupported Media Type", """{"error":"Content-Type must be application/json"}""", token);
                 return;
             }
 
             var (statusCode, statusText, responseBody, sessionHeader) = await HandleJsonRpcAsync(req.Body);
-            await WriteHttpResponseAsync(stream, statusCode, statusText, responseBody, sessionHeader);
+            await WriteHttpResponseAsync(stream, statusCode, statusText, responseBody, token, sessionHeader);
+        }
+    }
+
+    public static bool IsAllowedHostHeader(string? hostHeader, int boundPort)
+    {
+        if (string.IsNullOrWhiteSpace(hostHeader)) return false;
+        string h = hostHeader.Trim();
+        return h.Equals($"127.0.0.1:{boundPort}", StringComparison.OrdinalIgnoreCase) ||
+               h.Equals($"localhost:{boundPort}", StringComparison.OrdinalIgnoreCase) ||
+               h.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+               h.Equals("localhost", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsJsonContentType(string? contentType)
+    {
+        if (string.IsNullOrWhiteSpace(contentType)) return false;
+        string mediaType = contentType.Split(';', 2)[0].Trim();
+        return mediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase) ||
+               mediaType.Equals("application/json-rpc", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool VerifyBearerToken(string? authHeader, string? expectedToken)
+    {
+        if (string.IsNullOrWhiteSpace(authHeader) || string.IsNullOrWhiteSpace(expectedToken))
+            return false;
+        const string prefix = "Bearer ";
+        if (!authHeader.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            return false;
+        string supplied = authHeader[prefix.Length..].Trim();
+        byte[] a = Encoding.UTF8.GetBytes(supplied);
+        byte[] b = Encoding.UTF8.GetBytes(expectedToken);
+        try
+        {
+            return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(a);
+            CryptographicOperations.ZeroMemory(b);
         }
     }
 
@@ -205,14 +351,17 @@ public sealed class IslandMcpServerService : IDisposable
 
         JsonDocument doc;
         try { doc = JsonDocument.Parse(body); }
-        catch (Exception ex) { return (400, "Bad Request", BuildRpcError(null, -32700, $"Parse error: {ex.Message}"), null); }
+        catch { return (400, "Bad Request", BuildRpcError(null, -32700, "Invalid JSON payload"), null); }
 
         using (doc)
         {
             var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return (400, "Bad Request", BuildRpcError(null, -32600, "JSON-RPC payload must be an object"), null);
+
             bool hasId = root.TryGetProperty("id", out var idEl) && idEl.ValueKind != JsonValueKind.Null && idEl.ValueKind != JsonValueKind.Undefined;
             string? idRaw = hasId ? idEl.GetRawText() : null;
-            string method = root.TryGetProperty("method", out var mEl) ? mEl.GetString() ?? "" : "";
+            string method = root.TryGetProperty("method", out var mEl) && mEl.ValueKind == JsonValueKind.String ? mEl.GetString() ?? "" : "";
 
             // Notifications (no id) return 202 Accepted per MCP Streamable HTTP spec
             if (!hasId || method.StartsWith("notifications/", StringComparison.OrdinalIgnoreCase))
@@ -223,7 +372,8 @@ public sealed class IslandMcpServerService : IDisposable
                 case "initialize":
                 {
                     string requestedProto = "2025-03-26";
-                    if (root.TryGetProperty("params", out var p) && p.TryGetProperty("protocolVersion", out var pv) && pv.ValueKind == JsonValueKind.String)
+                    if (root.TryGetProperty("params", out var p) && p.ValueKind == JsonValueKind.Object &&
+                        p.TryGetProperty("protocolVersion", out var pv) && pv.ValueKind == JsonValueKind.String)
                     {
                         string v = pv.GetString() ?? "";
                         if (!string.IsNullOrEmpty(v)) requestedProto = v;
@@ -233,7 +383,7 @@ public sealed class IslandMcpServerService : IDisposable
                     {
                         protocolVersion = requestedProto,
                         capabilities = new { tools = new { listChanged = false } },
-                        serverInfo = new { name = "windows-island", version = "4.3.0" }
+                        serverInfo = new { name = "windows-island", version = "5.0.0" }
                     };
                     return (200, "OK", BuildRpcResult(idRaw!, result), $"Mcp-Session-Id: {sessionId}\r\n");
                 }
@@ -254,7 +404,8 @@ public sealed class IslandMcpServerService : IDisposable
 
                 case "tools/call":
                 {
-                    if (!root.TryGetProperty("params", out var p) || !p.TryGetProperty("name", out var nameEl))
+                    if (!root.TryGetProperty("params", out var p) || p.ValueKind != JsonValueKind.Object ||
+                        !p.TryGetProperty("name", out var nameEl) || nameEl.ValueKind != JsonValueKind.String)
                         return (200, "OK", BuildRpcError(idRaw, -32602, "Missing tool name"), null);
 
                     string toolName = nameEl.GetString() ?? "";
@@ -274,9 +425,10 @@ public sealed class IslandMcpServerService : IDisposable
                     }
                     catch (Exception ex)
                     {
+                        App.LogDiag($"McpServer.Tool:{toolName}", ex.Message);
                         var resObj = new
                         {
-                            content = new[] { new { type = "text", text = $"工具执行异常：{ex.Message}" } },
+                            content = new[] { new { type = "text", text = "工具执行异常，请查看诊断日志" } },
                             isError = true
                         };
                         return (200, "OK", BuildRpcResult(idRaw!, resObj), null);
@@ -295,76 +447,253 @@ public sealed class IslandMcpServerService : IDisposable
     private static string BuildRpcError(string? idRaw, int code, string message)
         => $"{{\"jsonrpc\":\"2.0\",\"id\":{idRaw ?? "null"},\"error\":{{\"code\":{code},\"message\":{JsonSerializer.Serialize(message)}}}}}";
 
-    private sealed record ParsedHttpRequest(string Method, string Path, string Body);
+    private sealed record ParsedHttpRequest(
+        string Method,
+        string Path,
+        string Host,
+        string Origin,
+        string ContentType,
+        string Authorization,
+        string Body);
 
-    private static async Task<ParsedHttpRequest?> ReadHttpRequestAsync(NetworkStream stream, CancellationToken token)
+    private sealed record HttpParseResult(
+        ParsedHttpRequest? Request,
+        int? ErrorStatusCode = null,
+        string? ErrorReason = null,
+        string? ErrorMessage = null);
+
+    private static async Task<HttpParseResult> ReadHttpRequestAsync(Stream stream, CancellationToken token)
     {
         var raw = new MemoryStream();
         byte[] buf = new byte[4096];
         int headerEnd = -1;
 
-        while (headerEnd < 0 && raw.Length < 65536)
+        using (var headerCts = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
-            int n = await stream.ReadAsync(buf, token);
-            if (n <= 0) return null;
-            raw.Write(buf, 0, n);
-            headerEnd = FindHeaderEnd(raw.GetBuffer(), (int)raw.Length);
+            headerCts.CancelAfter(HeaderReadTimeout);
+            try
+            {
+                while (headerEnd < 0)
+                {
+                    if (raw.Length >= MaxHeaderBytes)
+                        return new HttpParseResult(null, 431, "Request Header Fields Too Large", "Headers exceed limit");
+
+                    int maxRead = Math.Min(buf.Length, MaxHeaderBytes - (int)raw.Length + 1);
+                    int n = await stream.ReadAsync(buf.AsMemory(0, maxRead), headerCts.Token);
+                    if (n <= 0) return new HttpParseResult(null);
+                    raw.Write(buf, 0, n);
+                    headerEnd = FindHeaderEnd(raw.GetBuffer(), (int)raw.Length);
+                    if (headerEnd < 0 && raw.Length > MaxHeaderBytes)
+                        return new HttpParseResult(null, 431, "Request Header Fields Too Large", "Headers exceed limit");
+                }
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                return new HttpParseResult(null, 408, "Request Timeout", "Header read timed out");
+            }
         }
-        if (headerEnd < 0) return null;
 
         string headerText = Encoding.ASCII.GetString(raw.GetBuffer(), 0, headerEnd);
         string[] lines = headerText.Split("\r\n", StringSplitOptions.None);
-        if (lines.Length == 0) return null;
+        if (lines.Length == 0) return new HttpParseResult(null, 400, "Bad Request", "Malformed request line");
 
         string[] reqLine = lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (reqLine.Length < 2) return null;
+        if (reqLine.Length < 3 || !reqLine[2].StartsWith("HTTP/", StringComparison.OrdinalIgnoreCase))
+            return new HttpParseResult(null, 400, "Bad Request", "Malformed HTTP request line");
         string method = reqLine[0].ToUpperInvariant();
         string path = reqLine[1];
 
-        int contentLength = 0;
+        string host = "";
+        string origin = "";
+        string contentType = "";
+        string authorization = "";
+        int? contentLength = null;
         bool isChunked = false;
+        bool hasTransferEncoding = false;
+
         for (int i = 1; i < lines.Length; i++)
         {
             int colon = lines[i].IndexOf(':');
-            if (colon <= 0) continue;
+            if (colon <= 0) return new HttpParseResult(null, 400, "Bad Request", "Malformed header");
             string k = lines[i][..colon].Trim();
             string v = lines[i][(colon + 1)..].Trim();
-            if (k.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
-                int.TryParse(v, out contentLength);
-            else if (k.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) && v.Contains("chunked", StringComparison.OrdinalIgnoreCase))
-                isChunked = true;
+
+            if (k.Equals("Host", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrEmpty(host))
+                    return new HttpParseResult(null, 400, "Bad Request", "Duplicate Host header");
+                host = v;
+            }
+            else if (k.Equals("Origin", StringComparison.OrdinalIgnoreCase))
+            {
+                origin = v;
+            }
+            else if (k.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+            {
+                contentType = v;
+            }
+            else if (k.Equals("Authorization", StringComparison.OrdinalIgnoreCase))
+            {
+                authorization = v;
+            }
+            else if (k.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!int.TryParse(v, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int parsedLen) || parsedLen < 0)
+                    return new HttpParseResult(null, 400, "Bad Request", "Invalid Content-Length");
+                if (contentLength.HasValue && contentLength.Value != parsedLen)
+                    return new HttpParseResult(null, 400, "Bad Request", "Conflicting Content-Length headers");
+                contentLength = parsedLen;
+            }
+            else if (k.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+            {
+                hasTransferEncoding = true;
+                if (v.Equals("chunked", StringComparison.OrdinalIgnoreCase))
+                    isChunked = true;
+                else
+                    return new HttpParseResult(null, 400, "Bad Request", "Unsupported Transfer-Encoding");
+            }
         }
+
+        if (hasTransferEncoding && contentLength.HasValue)
+            return new HttpParseResult(null, 400, "Bad Request", "Cannot combine Transfer-Encoding and Content-Length");
+
+        if (contentLength.HasValue && contentLength.Value > MaxBodyBytes)
+            return new HttpParseResult(null, 413, "Payload Too Large", $"Request body exceeds {MaxBodyBytes} bytes");
 
         int bodyStart = headerEnd + 4;
-        var bodyMs = new MemoryStream();
-        if ((int)raw.Length > bodyStart)
-            bodyMs.Write(raw.GetBuffer(), bodyStart, (int)raw.Length - bodyStart);
+        int initialBodyBytes = Math.Max(0, (int)raw.Length - bodyStart);
 
-        if (isChunked)
+        using var bodyCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        bodyCts.CancelAfter(BodyReadTimeout);
+
+        try
         {
-            while (!Encoding.ASCII.GetString(bodyMs.GetBuffer(), 0, (int)bodyMs.Length).Contains("0\r\n\r\n"))
+            if (isChunked)
             {
-                int n = await stream.ReadAsync(buf, token);
-                if (n <= 0) break;
-                bodyMs.Write(buf, 0, n);
-                if (bodyMs.Length > 1024 * 1024) break;
+                var (ok, decoded, errCode, errReason, errMsg) = await ReadChunkedBodyAsync(
+                    stream, raw.GetBuffer(), bodyStart, initialBodyBytes, MaxBodyBytes, bodyCts.Token);
+                if (!ok) return new HttpParseResult(null, errCode, errReason, errMsg);
+                return new HttpParseResult(new ParsedHttpRequest(method, path, host, origin, contentType, authorization, decoded));
             }
-            string decoded = DecodeChunked(bodyMs.ToArray());
-            return new ParsedHttpRequest(method, path, decoded);
-        }
 
-        while (bodyMs.Length < contentLength && contentLength <= 1024 * 1024)
+            int expectedLen = contentLength ?? 0;
+            if (expectedLen == 0)
+            {
+                return new HttpParseResult(new ParsedHttpRequest(method, path, host, origin, contentType, authorization, ""));
+            }
+
+            if (initialBodyBytes > expectedLen)
+                initialBodyBytes = expectedLen;
+
+            var bodyMs = new MemoryStream(expectedLen);
+            if (initialBodyBytes > 0)
+                bodyMs.Write(raw.GetBuffer(), bodyStart, initialBodyBytes);
+
+            while (bodyMs.Length < expectedLen)
+            {
+                int toRead = Math.Min(buf.Length, expectedLen - (int)bodyMs.Length);
+                int n = await stream.ReadAsync(buf.AsMemory(0, toRead), bodyCts.Token);
+                if (n <= 0)
+                    return new HttpParseResult(null, 400, "Bad Request", "Incomplete request body");
+                bodyMs.Write(buf, 0, n);
+            }
+
+            string body = Encoding.UTF8.GetString(bodyMs.GetBuffer(), 0, (int)bodyMs.Length);
+            return new HttpParseResult(new ParsedHttpRequest(method, path, host, origin, contentType, authorization, body));
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
-            int toRead = Math.Min(buf.Length, contentLength - (int)bodyMs.Length);
-            int n = await stream.ReadAsync(buf.AsMemory(0, toRead), token);
-            if (n <= 0) break;
-            bodyMs.Write(buf, 0, n);
+            return new HttpParseResult(null, 408, "Request Timeout", "Body read timed out");
+        }
+    }
+
+    private static async Task<(bool Ok, string Body, int ErrorCode, string ErrorReason, string ErrorMessage)> ReadChunkedBodyAsync(
+        Stream stream, byte[] initialBuf, int offset, int count, int maxBytes, CancellationToken ct)
+    {
+        var pending = new List<byte>(Math.Max(count, 256));
+        for (int i = 0; i < count; i++) pending.Add(initialBuf[offset + i]);
+
+        int cursor = 0;
+        byte[] readBuf = new byte[4096];
+        var decoded = new MemoryStream();
+
+        async Task<bool> FillMoreAsync()
+        {
+            if (cursor > 0 && cursor == pending.Count)
+            {
+                pending.Clear();
+                cursor = 0;
+            }
+            else if (cursor > 4096)
+            {
+                pending.RemoveRange(0, cursor);
+                cursor = 0;
+            }
+
+            int n = await stream.ReadAsync(readBuf, ct);
+            if (n <= 0) return false;
+            for (int i = 0; i < n; i++) pending.Add(readBuf[i]);
+            return true;
         }
 
-        string body = contentLength > 0
-            ? Encoding.UTF8.GetString(bodyMs.GetBuffer(), 0, Math.Min((int)bodyMs.Length, contentLength))
-            : Encoding.UTF8.GetString(bodyMs.GetBuffer(), 0, (int)bodyMs.Length);
-        return new ParsedHttpRequest(method, path, body);
+        async Task<string?> ReadLineAsync()
+        {
+            while (true)
+            {
+                for (int i = cursor; i <= pending.Count - 2; i++)
+                {
+                    if (pending[i] == '\r' && pending[i + 1] == '\n')
+                    {
+                        byte[] lineBytes = new byte[i - cursor];
+                        pending.CopyTo(cursor, lineBytes, 0, lineBytes.Length);
+                        cursor = i + 2;
+                        return Encoding.ASCII.GetString(lineBytes);
+                    }
+                }
+                if (pending.Count - cursor > 1024) return null;
+                if (!await FillMoreAsync()) return null;
+            }
+        }
+
+        while (true)
+        {
+            string? sizeLine = await ReadLineAsync();
+            if (sizeLine == null)
+                return (false, "", 400, "Bad Request", "Malformed chunked stream");
+
+            string hex = sizeLine.Split(';', 2)[0].Trim();
+            if (!int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out int chunkSize) || chunkSize < 0)
+                return (false, "", 400, "Bad Request", "Invalid chunk size");
+
+            if (chunkSize == 0)
+            {
+                // Consume optional trailer lines up to terminating empty CRLF
+                while (true)
+                {
+                    string? trailer = await ReadLineAsync();
+                    if (trailer == null) return (false, "", 400, "Bad Request", "Unterminated chunked trailer");
+                    if (trailer.Length == 0) break;
+                }
+                return (true, Encoding.UTF8.GetString(decoded.GetBuffer(), 0, (int)decoded.Length), 0, "", "");
+            }
+
+            if (decoded.Length + chunkSize > maxBytes)
+                return (false, "", 413, "Payload Too Large", $"Chunked body exceeds {maxBytes} bytes");
+
+            while (pending.Count - cursor < chunkSize + 2)
+            {
+                if (!await FillMoreAsync())
+                    return (false, "", 400, "Bad Request", "Truncated chunk data");
+            }
+
+            byte[] chunkData = new byte[chunkSize];
+            pending.CopyTo(cursor, chunkData, 0, chunkSize);
+            cursor += chunkSize;
+            if (pending[cursor] != '\r' || pending[cursor + 1] != '\n')
+                return (false, "", 400, "Bad Request", "Missing CRLF after chunk data");
+            cursor += 2;
+            decoded.Write(chunkData, 0, chunkData.Length);
+        }
     }
 
     private static int FindHeaderEnd(byte[] data, int len)
@@ -377,30 +706,8 @@ public sealed class IslandMcpServerService : IDisposable
         return -1;
     }
 
-    private static string DecodeChunked(byte[] raw)
-    {
-        var result = new MemoryStream();
-        int idx = 0;
-        while (idx < raw.Length)
-        {
-            int lineEnd = -1;
-            for (int i = idx; i <= raw.Length - 2; i++)
-            {
-                if (raw[i] == '\r' && raw[i + 1] == '\n') { lineEnd = i; break; }
-            }
-            if (lineEnd < 0) break;
-            string hex = Encoding.ASCII.GetString(raw, idx, lineEnd - idx).Split(';')[0].Trim();
-            if (!int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out int chunkSize) || chunkSize <= 0)
-                break;
-            idx = lineEnd + 2;
-            int avail = Math.Min(chunkSize, raw.Length - idx);
-            result.Write(raw, idx, avail);
-            idx += avail + 2;
-        }
-        return Encoding.UTF8.GetString(result.ToArray());
-    }
-
-    private static async Task WriteHttpResponseAsync(NetworkStream stream, int code, string reason, string body, string? extraHeaders = null)
+    private static async Task WriteHttpResponseAsync(
+        Stream stream, int code, string reason, string body, CancellationToken ct, string? extraHeaders = null)
     {
         byte[] bodyBytes = string.IsNullOrEmpty(body) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(body);
         var sb = new StringBuilder();
@@ -409,20 +716,24 @@ public sealed class IslandMcpServerService : IDisposable
             sb.Append("Content-Type: application/json; charset=utf-8\r\n");
         sb.Append($"Content-Length: {bodyBytes.Length}\r\n");
         sb.Append("Connection: close\r\n");
+        sb.Append("Cache-Control: no-store\r\n");
         if (!string.IsNullOrEmpty(extraHeaders))
             sb.Append(extraHeaders);
         sb.Append("\r\n");
 
         byte[] headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
-        await stream.WriteAsync(headerBytes);
+        using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        writeCts.CancelAfter(TimeSpan.FromSeconds(10));
+        await stream.WriteAsync(headerBytes, writeCts.Token);
         if (bodyBytes.Length > 0)
-            await stream.WriteAsync(bodyBytes);
-        await stream.FlushAsync();
+            await stream.WriteAsync(bodyBytes, writeCts.Token);
+        await stream.FlushAsync(writeCts.Token);
     }
 
     public void Dispose()
     {
         _disposed = true;
         Stop();
+        _connectionSlots.Dispose();
     }
 }

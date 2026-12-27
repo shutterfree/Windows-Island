@@ -44,56 +44,32 @@ public sealed record IslandMessage(
 /// </summary>
 public sealed class MessageIslandService : IDisposable
 {
-    private const uint EVENT_OBJECT_SHOW = 0x8002;
-    private const uint EVENT_OBJECT_NAMECHANGE = 0x800C;
-    private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
-    private const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
-    private const int OBJID_WINDOW = 0;
     private const int HSHELL_REDRAW = 6;
     private const int HSHELL_FLASH = 0x8006;
 
-    private delegate void WinEventDelegate(
-        IntPtr hWinEventHook,
-        uint eventType,
-        IntPtr hwnd,
-        int idObject,
-        int idChild,
-        uint dwEventThread,
-        uint dwmsEventTime);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr SetWinEventHook(
-        uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc,
-        uint idProcess, uint idThread, uint dwFlags);
-
-    [DllImport("user32.dll")] private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool RegisterShellHookWindow(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool DeregisterShellHookWindow(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern uint RegisterWindowMessage(string lpString);
 
-    private static readonly Regex UnreadCountRegex = new(@"[\(\[（](\d+)[\)\]）]", RegexOptions.Compiled);
-
     private readonly ConcurrentDictionary<uint, (IslandMessageSource? Source, DateTime CachedAt)> _pidSourceCache = new();
     private readonly ConcurrentDictionary<IslandMessageSource, DateTime> _lastPrimaryToastUtc = new();
     private readonly ConcurrentDictionary<IslandMessageSource, DateTime> _lastAssistPopupUtc = new();
-    private readonly ConcurrentDictionary<IslandMessageSource, int> _lastUnreadCounts = new();
     private readonly ConcurrentDictionary<IslandMessageSource, DateTime> _lastAudibleUtc = new();
     private readonly ConcurrentDictionary<IslandMessageSource, DateTime> _lastSilentSinceUtc = new();
     private readonly ConcurrentDictionary<IslandMessageSource, Dictionary<string, (int Count, string Raw)>> _uiaUnreadBaseline = new();
+    private HashSet<uint> _cachedWeChatPids = new();
+    private HashSet<uint> _cachedQqPids = new();
+    private DateTime _pidRefreshUtc = DateTime.MinValue;
     private readonly HashSet<uint> _seenNotificationIds = new();
     private readonly HashSet<uint> _dismissedNotificationIds = new();
     private readonly List<IslandMessage> _recentMessages = new();
     private readonly object _historyLock = new();
-    private int _pollTickCounter;
+    private readonly object _audioEnumLock = new();
+    private MMDeviceEnumerator? _audioEnumerator;
 
-    private WinEventDelegate? _winEventProc;
-    private IntPtr _showHook;
-    private IntPtr _nameHook;
     private IntPtr _shellHookHwnd;
     private uint _shellHookMessageId;
     private Timer? _pollTimer;
@@ -202,8 +178,9 @@ public sealed class MessageIslandService : IDisposable
         _interruptEnabled = enableInterrupt;
         _assistEnabled = enableAssist;
 
-        if (_assistEnabled)
-            InstallWinEventHooks();
+        // Avoid global WinEventHook(EVENT_OBJECT_NAMECHANGE/SHOW, pid=0) which floods WPF's UI thread message pump
+        // across every app on Windows, and avoid eager startup UIA FindAll walks.
+        // WeChat/QQ coverage relies on UserNotificationListener + zero-overhead HSHELL_FLASH + cached audio chime.
 
         try
         {
@@ -216,19 +193,8 @@ public sealed class MessageIslandService : IDisposable
         }
         catch { }
 
-        // Seed UIA unread baselines once on background thread so future diffs never falsely report old pinned unread chats
-        if (_assistEnabled)
-        {
-            _ = Task.Run(() =>
-            {
-                RefreshUiaUnreadBaseline(IslandMessageSource.WeChat);
-                RefreshUiaUnreadBaseline(IslandMessageSource.QQ);
-            });
-        }
-
-        // Start lightweight 1.2s background diff poller (essential for unpackaged Win32/WPF EXEs where
-        // NotificationChanged rarely fires, and also checks tray-minimized WeChat/QQ chime bursts).
-        _pollTimer ??= new Timer(_ => _ = PollTickAsync(), null, TimeSpan.FromMilliseconds(1200), TimeSpan.FromMilliseconds(1200));
+        // Lightweight 2.2s background diff poller (UserNotificationListener also pushes immediately via event)
+        _pollTimer ??= new Timer(_ => _ = PollTickAsync(), null, TimeSpan.FromMilliseconds(2200), TimeSpan.FromMilliseconds(2200));
     }
 
     public async Task<bool> EnsureNotificationAccessAsync()
@@ -393,13 +359,6 @@ public sealed class MessageIslandService : IDisposable
             // Channel 3: Tray-minimized WeChat 4.0 / QQ notification chime detector
             if (_assistEnabled && _interruptEnabled)
                 CheckTrayChatAudioChime();
-
-            // Silently keep UIA unread baseline fresh every ~6s (when no assist popup is mid-flight)
-            if (_assistEnabled && (++_pollTickCounter % 5 == 0))
-            {
-                RefreshUiaUnreadBaseline(IslandMessageSource.WeChat);
-                RefreshUiaUnreadBaseline(IslandMessageSource.QQ);
-            }
         }
         finally
         {
@@ -495,30 +454,52 @@ public sealed class MessageIslandService : IDisposable
     {
         try
         {
-            var weixinPids = CollectPids("Weixin", "WeChat");
-            var qqPids = CollectPids("QQ", "TIM");
+            // Refresh WeChat/QQ PIDs at most once every 15 seconds (avoids 4 OS process-table snapshots every tick!)
+            var now = DateTime.UtcNow;
+            if ((now - _pidRefreshUtc).TotalSeconds >= 15.0)
+            {
+                _pidRefreshUtc = now;
+                _cachedWeChatPids = CollectPids("Weixin", "WeChat");
+                _cachedQqPids = CollectPids("QQ", "TIM");
+            }
+
+            var weixinPids = _cachedWeChatPids;
+            var qqPids = _cachedQqPids;
             if (weixinPids.Count == 0 && qqPids.Count == 0) return;
 
             bool wechatAudible = false;
             bool qqAudible = false;
 
-            using var enumerator = new MMDeviceEnumerator();
-            using var device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-            var sessions = device.AudioSessionManager.Sessions;
-            for (int i = 0; i < sessions.Count; i++)
+            lock (_audioEnumLock)
             {
-                using var session = sessions[i];
-                uint pid = session.GetProcessID;
-                if (pid == 0) continue;
-
-                bool isWeChat = weixinPids.Contains(pid);
-                bool isQQ = !isWeChat && qqPids.Contains(pid);
-                if (!isWeChat && !isQQ) continue;
-
-                if (session.AudioMeterInformation.MasterPeakValue > 0.002f)
+                if (_disposed) return;
+                try
                 {
-                    if (isWeChat) wechatAudible = true;
-                    else qqAudible = true;
+                    _audioEnumerator ??= new MMDeviceEnumerator();
+                    using var device = _audioEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                    var sessions = device.AudioSessionManager.Sessions;
+                    for (int i = 0; i < sessions.Count; i++)
+                    {
+                        using var session = sessions[i];
+                        uint pid = session.GetProcessID;
+                        if (pid == 0) continue;
+
+                        bool isWeChat = weixinPids.Contains(pid);
+                        bool isQQ = !isWeChat && qqPids.Contains(pid);
+                        if (!isWeChat && !isQQ) continue;
+
+                        if (session.AudioMeterInformation.MasterPeakValue > 0.002f)
+                        {
+                            if (isWeChat) wechatAudible = true;
+                            else qqAudible = true;
+                        }
+                    }
+                }
+                catch
+                {
+                    try { _audioEnumerator?.Dispose(); } catch { }
+                    _audioEnumerator = null;
+                    return;
                 }
             }
 
@@ -719,90 +700,10 @@ public sealed class MessageIslandService : IDisposable
         return IslandMessageSource.System;
     }
 
-    // Channel 2b: Non-invasive WinEventHook for WeChat 4.0 (mmui/Qt), WeChat 3.9, and QQ popups/unread title changes
-    private void InstallWinEventHooks()
-    {
-        if (_disposed || _showHook != IntPtr.Zero) return;
-        try
-        {
-            _winEventProc ??= OnWinEvent;
-            _showHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, IntPtr.Zero, _winEventProc, 0, 0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-            _nameHook = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, IntPtr.Zero, _winEventProc, 0, 0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        }
-        catch { }
-    }
-
-    private void RemoveWinEventHooks()
-    {
-        if (_showHook != IntPtr.Zero) { try { UnhookWinEvent(_showHook); } catch { } _showHook = IntPtr.Zero; }
-        if (_nameHook != IntPtr.Zero) { try { UnhookWinEvent(_nameHook); } catch { } _nameHook = IntPtr.Zero; }
-    }
-
-    private void OnWinEvent(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
-    {
-        if (_disposed || !_assistEnabled || !_interruptEnabled || hwnd == IntPtr.Zero || idObject != OBJID_WINDOW)
-            return;
-
-        try
-        {
-            GetWindowThreadProcessId(hwnd, out uint pid);
-            if (pid == 0) return;
-
-            var source = ResolveChatProcessSource(pid);
-            if (source == null || IsSuppressedByRecentToast(source.Value)) return;
-
-            IntPtr fg = GetForegroundWindow();
-            if (fg != IntPtr.Zero)
-            {
-                GetWindowThreadProcessId(fg, out uint fgPid);
-                if (fgPid == pid) return;
-            }
-
-            var classSb = new StringBuilder(128);
-            GetClassName(hwnd, classSb, classSb.Capacity);
-            string className = classSb.ToString();
-
-            var titleSb = new StringBuilder(256);
-            GetWindowText(hwnd, titleSb, titleSb.Capacity);
-            string title = titleSb.ToString().Trim();
-
-            if (eventType == EVENT_OBJECT_SHOW)
-            {
-                if (!IsWindowVisible(hwnd)) return;
-                // Strictly match real notification/toast popups (avoid WeChat 4.0 internal mmui tooltips & menus!)
-                bool isToastPopup =
-                    className.Contains("Toast", StringComparison.OrdinalIgnoreCase) ||
-                    className.Contains("Notify", StringComparison.OrdinalIgnoreCase) ||
-                    className.Contains("NewMsg", StringComparison.OrdinalIgnoreCase) ||
-                    className.Contains("MsgTip", StringComparison.OrdinalIgnoreCase);
-
-                if (!isToastPopup) return;
-                EmitAssistMessage(source.Value, string.IsNullOrWhiteSpace(title) ? "收到一条新消息，点击查看" : title);
-            }
-            else if (eventType == EVENT_OBJECT_NAMECHANGE && !string.IsNullOrWhiteSpace(title))
-            {
-                var match = UnreadCountRegex.Match(title);
-                if (match.Success && int.TryParse(match.Groups[1].Value, out int unread) && unread > 0)
-                {
-                    int prev = _lastUnreadCounts.GetOrAdd(source.Value, 0);
-                    _lastUnreadCounts[source.Value] = unread;
-                    if (unread > prev)
-                        EmitAssistMessage(source.Value, $"有 {unread} 条未读新消息，点击查看");
-                }
-                else if (title.Contains("新消息", StringComparison.Ordinal))
-                {
-                    EmitAssistMessage(source.Value, title);
-                }
-                else
-                {
-                    _lastUnreadCounts[source.Value] = 0;
-                }
-            }
-        }
-        catch { }
-    }
+    // Global WinEventHooks (EVENT_OBJECT_NAMECHANGE / EVENT_OBJECT_SHOW across all PIDs) intentionally omitted:
+    // hooking pid=0 floods the WPF UI thread with cross-app messages/sec and causes UI lag.
+    private void InstallWinEventHooks() { }
+    private void RemoveWinEventHooks() { }
 
     private static readonly Regex ToastBodySenderRegex = new(
         @"^(?:\[\d+条\]\s*)?([^:：\r\n]{1,24})\s*[:：]",
@@ -866,10 +767,10 @@ public sealed class MessageIslandService : IDisposable
         string appName = source == IslandMessageSource.WeChat ? "微信" : "QQ";
         string cleanPreview = preview.Length > 44 ? preview[..44] + "…" : preview;
 
-        // Wait briefly (260ms) & poll Windows Toast first so official exact sender name ALWAYS wins over fallback!
+        // Wait briefly (500ms) & poll Windows Toast first so official exact sender name wins over fallback
         _ = Task.Run(async () =>
         {
-            await Task.Delay(260);
+            await Task.Delay(500);
             await PollWindowsToastsOnceAsync();
             if (IsSuppressedByRecentToast(source))
                 return;
@@ -989,31 +890,58 @@ public sealed class MessageIslandService : IDisposable
             var root = AutomationElement.FromHandle(targetHwnd);
             if (root == null) return null;
 
+            // Bounded TreeWalker scan (max 160 nodes / 120ms budget) instead of unbounded FindAll(Descendants)
             var map = new Dictionary<string, (int Count, string Raw)>(StringComparer.Ordinal);
-            var cond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem);
-            var items = root.FindAll(TreeScope.Descendants, cond);
-            int limit = Math.Min(items.Count, 30);
-            for (int i = 0; i < limit; i++)
+            var walker = TreeWalker.ControlViewWalker;
+            var sw = Stopwatch.StartNew();
+            int visited = 0;
+            var stack = new Stack<(AutomationElement El, int Depth)>();
+            stack.Push((root, 0));
+
+            while (stack.Count > 0 && visited < 160 && sw.ElapsedMilliseconds < 120 && map.Count < 24)
             {
-                string itemName = (items[i].Current.Name ?? "").Trim();
-                if (string.IsNullOrWhiteSpace(itemName)) continue;
-
-                var m = UiaUnreadRowRegex.Match(itemName);
-                if (!m.Success) continue;
-
-                string candidate = m.Groups[1].Value.Trim();
-                if (candidate.Length is 0 or > 24 || IsIgnoredWeChatRow(candidate)) continue;
-
-                int count = 1;
-                for (int g = 2; g <= 4; g++)
+                var (el, depth) = stack.Pop();
+                visited++;
+                try
                 {
-                    if (m.Groups[g].Success && int.TryParse(m.Groups[g].Value, out int parsed) && parsed > 0)
+                    if (el.Current.ControlType == ControlType.ListItem)
                     {
-                        count = parsed;
-                        break;
+                        string itemName = (el.Current.Name ?? "").Trim();
+                        if (!string.IsNullOrWhiteSpace(itemName))
+                        {
+                            var m = UiaUnreadRowRegex.Match(itemName);
+                            if (m.Success)
+                            {
+                                string candidate = m.Groups[1].Value.Trim();
+                                if (candidate.Length is > 0 and <= 24 && !IsIgnoredWeChatRow(candidate))
+                                {
+                                    int count = 1;
+                                    for (int g = 2; g <= 4; g++)
+                                    {
+                                        if (m.Groups[g].Success && int.TryParse(m.Groups[g].Value, out int parsed) && parsed > 0)
+                                        {
+                                            count = parsed;
+                                            break;
+                                        }
+                                    }
+                                    map[candidate] = (count, itemName);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if (depth >= 8) continue;
+                    var child = walker.GetFirstChild(el);
+                    int childCount = 0;
+                    while (child != null && childCount < 40 && sw.ElapsedMilliseconds < 120)
+                    {
+                        stack.Push((child, depth + 1));
+                        child = walker.GetNextSibling(child);
+                        childCount++;
                     }
                 }
-                map[candidate] = (count, itemName);
+                catch { }
             }
             return map;
         }
@@ -1072,6 +1000,11 @@ public sealed class MessageIslandService : IDisposable
         _disposed = true;
         _pollTimer?.Dispose();
         _pollTimer = null;
+        lock (_audioEnumLock)
+        {
+            try { _audioEnumerator?.Dispose(); } catch { }
+            _audioEnumerator = null;
+        }
         RemoveWinEventHooks();
         if (_shellHookHwnd != IntPtr.Zero)
         {

@@ -16,6 +16,16 @@ const ISLAND_HOST = '127.0.0.1';
 const ISLAND_PORT = 47825;
 const ISLAND_PATH = '/mcp';
 
+function readIslandToken() {
+  try {
+    const appData = process.env.APPDATA || '';
+    if (!appData) return '';
+    const tokenPath = path.join(appData, 'IslandWidget', 'mcp_token');
+    if (fs.existsSync(tokenPath)) return fs.readFileSync(tokenPath, 'utf8').trim();
+  } catch {}
+  return '';
+}
+
 const SUBSTANTIAL_TOOLS = new Set([
   'run_command', 'write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content'
 ]);
@@ -73,6 +83,9 @@ function sendNotify(title, subtitle, accent = 'blue', durationSec = 4.2, extra =
         }
       });
       const buf = Buffer.from(payload, 'utf8');
+      const token = readIslandToken();
+      const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': buf.length };
+      if (token) headers['Authorization'] = `Bearer ${token}`;
       const req = http.request(
         {
           hostname: ISLAND_HOST,
@@ -80,7 +93,7 @@ function sendNotify(title, subtitle, accent = 'blue', durationSec = 4.2, extra =
           path: ISLAND_PATH,
           method: 'POST',
           timeout: 650,
-          headers: { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': buf.length }
+          headers
         },
         (res) => { res.resume(); res.on('end', resolve); }
       );

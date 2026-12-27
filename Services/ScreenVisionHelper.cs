@@ -1,261 +1,85 @@
 using System;
-using System.Collections.Generic;
 using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
 using System.IO;
-using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using WinForms = System.Windows.Forms;
 
 namespace Island.Services;
 
 public sealed record CapturedScreen(byte[] JpegBytes, BitmapImage Thumbnail, int Width, int Height);
 
-public sealed record WindowCaptureResult(
-    byte[] JpegBytes,
-    int OriginX,
-    int OriginY,
-    int PhysicalWidth,
-    int PhysicalHeight,
-    int EncodedWidth,
-    int EncodedHeight);
-
-public sealed record ElementOverlayBox(int Index, Rectangle ScreenRect);
-
 /// <summary>
-/// Fast screen capture helper for AI Vision ("看屏幕"):
-/// - Left-click: 1-step full active monitor capture (resized to <= 1536px JPEG for fast upload)
+/// Lean zero-WinForms / zero-System.Drawing.Common screen capture helper for AI Vision &amp; Computer Use:
+/// - Left-click: 1-step full active monitor capture (resized JPEG via WPF WIC)
 /// - Right-click: crisp translucent region selection overlay to crop an exact area
+/// - Supports zero-flicker DWM capture exclusion during Computer Use so the live Island pill stays rock-solid.
 /// </summary>
 public static class ScreenVisionHelper
 {
-    private const uint PW_RENDERFULLCONTENT = 0x00000002;
+    private const uint WDA_NONE = 0x00000000;
+    private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
 
-    [DllImport("user32.dll")]
-    private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowDisplayAffinity(IntPtr hWnd, out uint pdwAffinity);
 
-    [DllImport("user32.dll")]
-    private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
-
-    /// <summary>
-    /// Captures a specific window at high clarity (PrintWindow PW_RENDERFULLCONTENT first so
-    /// occluded windows still render cleanly, with CopyFromScreen fallback if blank),
-    /// optionally drawing crisp Set-of-Mark element index badges for accurate grounding.
-    /// </summary>
-    public static async Task<WindowCaptureResult?> CaptureWindowAsync(
-        IntPtr hwnd,
+    public static async Task<CapturedScreen?> CaptureMonitorAsync(
         Window islandWindow,
-        IReadOnlyList<ElementOverlayBox>? overlays = null,
-        int maxDim = 1440)
+        bool preferZeroFlickerExclusion = false,
+        int maxDim = 1536,
+        int quality = 80,
+        bool createThumbnail = true)
     {
-        if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out var rect))
-            return null;
+        Visibility prevVis = Visibility.Visible;
+        MonitorDescriptor monitor = NativeDesktopUtil.GetPrimaryMonitor();
+        IntPtr hwnd = IntPtr.Zero;
+        bool alreadyExcluded = false;
+        bool appliedTransientExclude = false;
+        bool hidWindow = false;
 
-        int w = rect.Right - rect.Left;
-        int h = rect.Bottom - rect.Top;
-        if (w < 24 || h < 24) return null;
-
-        // Try PrintWindow first (doesn't even need to hide the island and works when occluded)
-        Bitmap? bmp = await Task.Run(() => CaptureViaPrintWindow(hwnd, w, h));
-
-        if (bmp == null || IsMostlyBlank(bmp))
+        await islandWindow.Dispatcher.InvokeAsync(() =>
         {
-            bmp?.Dispose();
-            bmp = null;
+            prevVis = islandWindow.Visibility;
+            monitor = ResolveMonitorForWindow(islandWindow);
+            hwnd = new WindowInteropHelper(islandWindow).Handle;
 
-            // Fallback: temporarily hide island for 1 frame and copy the window rectangle from screen
-            var prevVis = await islandWindow.Dispatcher.InvokeAsync(() =>
+            if (prevVis != Visibility.Visible)
+                return;
+
+            if (hwnd != IntPtr.Zero && GetWindowDisplayAffinity(hwnd, out uint curAff) && curAff == WDA_EXCLUDEFROMCAPTURE)
             {
-                var prev = islandWindow.Visibility;
-                islandWindow.Visibility = Visibility.Hidden;
-                return prev;
-            });
-            try
-            {
-                await Task.Delay(55);
-                bmp = await Task.Run(() => CaptureRawBitmap(rect.Left, rect.Top, w, h));
+                alreadyExcluded = true;
+                return;
             }
-            finally
+
+            if (preferZeroFlickerExclusion && hwnd != IntPtr.Zero && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
             {
-                await islandWindow.Dispatcher.InvokeAsync(() => islandWindow.Visibility = prevVis);
+                appliedTransientExclude = true;
+                return;
             }
-        }
 
-        if (bmp == null) return null;
-
-        return await Task.Run(() =>
-        {
-            using (bmp)
-            {
-                if (overlays != null && overlays.Count > 0)
-                    DrawSetOfMarkBadges(bmp, rect.Left, rect.Top, overlays);
-
-                var (bytes, encW, encH) = EncodeJpegOnly(bmp, maxDim, 82L);
-                return new WindowCaptureResult(bytes, rect.Left, rect.Top, w, h, encW, encH);
-            }
-        });
-    }
-
-    private static Bitmap? CaptureViaPrintWindow(IntPtr hwnd, int width, int height)
-    {
-        try
-        {
-            var bmp = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
-            using var g = Graphics.FromImage(bmp);
-            IntPtr hdc = g.GetHdc();
-            try
-            {
-                bool ok = PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT);
-                if (!ok)
-                {
-                    g.ReleaseHdc(hdc);
-                    bmp.Dispose();
-                    return null;
-                }
-            }
-            finally
-            {
-                try { g.ReleaseHdc(hdc); } catch { }
-            }
-            return bmp;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private static bool IsMostlyBlank(Bitmap bmp)
-    {
-        try
-        {
-            int samples = 0, dark = 0;
-            int stepX = Math.Max(1, bmp.Width / 8);
-            int stepY = Math.Max(1, bmp.Height / 8);
-            for (int y = stepY; y < bmp.Height - 2; y += stepY)
-            {
-                for (int x = stepX; x < bmp.Width - 2; x += stepX)
-                {
-                    var c = bmp.GetPixel(x, y);
-                    samples++;
-                    if (c.R < 3 && c.G < 3 && c.B < 3) dark++;
-                }
-            }
-            return samples > 0 && dark == samples;
-        }
-        catch { return false; }
-    }
-
-    private static void DrawSetOfMarkBadges(Bitmap bmp, int originX, int originY, IReadOnlyList<ElementOverlayBox> overlays)
-    {
-        try
-        {
-            using var g = Graphics.FromImage(bmp);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-
-            using var font = new Font("Segoe UI", 9.5f, System.Drawing.FontStyle.Bold, GraphicsUnit.Point);
-            using var boxPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(150, 99, 102, 241), 1.5f);
-            using var badgeBg = new SolidBrush(System.Drawing.Color.FromArgb(228, 17, 24, 39));
-            using var badgeBorder = new System.Drawing.Pen(System.Drawing.Color.FromArgb(230, 167, 139, 250), 1f);
-            using var textBrush = new SolidBrush(System.Drawing.Color.White);
-
-            var placedBadges = new List<Rectangle>(overlays.Count);
-
-            foreach (var item in overlays)
-            {
-                int rx = item.ScreenRect.Left - originX;
-                int ry = item.ScreenRect.Top - originY;
-                int rw = item.ScreenRect.Width;
-                int rh = item.ScreenRect.Height;
-                if (rx + rw < 0 || ry + rh < 0 || rx >= bmp.Width || ry >= bmp.Height) continue;
-
-                int clampedX = Math.Clamp(rx, 0, Math.Max(0, bmp.Width - 2));
-                int clampedY = Math.Clamp(ry, 0, Math.Max(0, bmp.Height - 2));
-                int clampedW = Math.Clamp(rw, 4, bmp.Width - clampedX);
-                int clampedH = Math.Clamp(rh, 4, bmp.Height - clampedY);
-                g.DrawRectangle(boxPen, clampedX, clampedY, clampedW, clampedH);
-
-                string label = item.Index.ToString();
-                var sz = g.MeasureString(label, font);
-                int bw = (int)Math.Ceiling(sz.Width) + 6;
-                int bh = (int)Math.Ceiling(sz.Height);
-                int bx = Math.Clamp(clampedX, 1, Math.Max(1, bmp.Width - bw - 1));
-                int by = Math.Clamp(clampedY - bh / 2, 1, Math.Max(1, bmp.Height - bh - 1));
-
-                var badgeRect = new Rectangle(bx, by, bw, bh);
-                // Avoid stacking badges directly on top of each other
-                bool overlaps = placedBadges.Any(p => p.IntersectsWith(badgeRect));
-                if (overlaps)
-                {
-                    int altY = Math.Clamp(clampedY + 2, 1, Math.Max(1, bmp.Height - bh - 1));
-                    badgeRect = new Rectangle(bx, altY, bw, bh);
-                }
-                placedBadges.Add(badgeRect);
-
-                g.FillRectangle(badgeBg, badgeRect);
-                g.DrawRectangle(badgeBorder, badgeRect);
-                g.DrawString(label, font, textBrush, badgeRect.X + 3, badgeRect.Y);
-            }
-        }
-        catch { }
-    }
-
-    private static (byte[] Bytes, int Width, int Height) EncodeJpegOnly(Bitmap source, int maxDim, long quality)
-    {
-        Bitmap toEncode = source;
-        bool disposeEncoded = false;
-
-        if (source.Width > maxDim || source.Height > maxDim)
-        {
-            double scale = Math.Min((double)maxDim / source.Width, (double)maxDim / source.Height);
-            int nw = Math.Max(1, (int)Math.Round(source.Width * scale));
-            int nh = Math.Max(1, (int)Math.Round(source.Height * scale));
-            toEncode = new Bitmap(nw, nh, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
-            using var g = Graphics.FromImage(toEncode);
-            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            g.DrawImage(source, 0, 0, nw, nh);
-            disposeEncoded = true;
-        }
-
-        try
-        {
-            using var ms = new MemoryStream();
-            var jpgCodec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
-            using var encParams = new EncoderParameters(1);
-            encParams.Param[0] = new EncoderParameter(Encoder.Quality, quality);
-            toEncode.Save(ms, jpgCodec, encParams);
-            return (ms.ToArray(), toEncode.Width, toEncode.Height);
-        }
-        finally
-        {
-            if (disposeEncoded) toEncode.Dispose();
-        }
-    }
-
-    public static async Task<CapturedScreen?> CaptureMonitorAsync(Window islandWindow)
-    {
-        var prevVis = islandWindow.Visibility;
-        try
-        {
-            // Temporarily hide island for 1 frame so the AI sees the clean screen behind it
             islandWindow.Visibility = Visibility.Hidden;
-            await Task.Delay(70);
+            hidWindow = true;
+        });
 
-            var screen = ResolveMonitorForWindow(islandWindow);
-            var bounds = screen.Bounds;
+        try
+        {
+            if (hidWindow)
+                await Task.Delay(55);
+            else if (appliedTransientExclude)
+                await Task.Delay(18);
+            // If alreadyExcluded or not visible -> 0ms delay!
 
-            return await Task.Run(() => CaptureRectangle(bounds.Left, bounds.Top, bounds.Width, bounds.Height));
+            var b = monitor.Bounds;
+            return await Task.Run(() => CaptureRectangle(b.Left, b.Top, b.Width, b.Height, maxDim, quality, createThumbnail));
         }
         catch
         {
@@ -263,7 +87,18 @@ public static class ScreenVisionHelper
         }
         finally
         {
-            islandWindow.Visibility = prevVis;
+            if (hidWindow || appliedTransientExclude)
+            {
+                await islandWindow.Dispatcher.InvokeAsync(() =>
+                {
+                    if (appliedTransientExclude && hwnd != IntPtr.Zero && !alreadyExcluded)
+                    {
+                        try { SetWindowDisplayAffinity(hwnd, WDA_NONE); } catch { }
+                    }
+                    if (hidWindow)
+                        islandWindow.Visibility = prevVis;
+                });
+            }
         }
     }
 
@@ -272,24 +107,24 @@ public static class ScreenVisionHelper
         var prevVis = islandWindow.Visibility;
         try
         {
+            var monitor = ResolveMonitorForWindow(islandWindow);
             islandWindow.Visibility = Visibility.Hidden;
-            await Task.Delay(70);
+            await Task.Delay(65);
 
-            var screen = ResolveMonitorForWindow(islandWindow);
-            var bounds = screen.Bounds;
-            var fullBmp = CaptureRawBitmap(bounds.Left, bounds.Top, bounds.Width, bounds.Height);
-            if (fullBmp == null) return null;
+            var bounds = monitor.Bounds;
+            byte[]? fullBgra = NativeDesktopUtil.CaptureScreenBgra32(bounds.Left, bounds.Top, bounds.Width, bounds.Height);
+            if (fullBgra == null) return null;
 
-            using (fullBmp)
-            {
-                var selected = ShowRegionOverlay(fullBmp, bounds);
-                if (selected == null || selected.Value.Width < 12 || selected.Value.Height < 12)
-                    return null;
+            var bgImg = BitmapSource.Create(bounds.Width, bounds.Height, 96, 96, PixelFormats.Bgr32, null, fullBgra, bounds.Width * 4);
+            bgImg.Freeze();
 
-                var rect = selected.Value;
-                using var cropped = fullBmp.Clone(rect, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
-                return EncodeJpegAndThumbnail(cropped);
-            }
+            var selected = ShowRegionOverlay(bgImg, bounds);
+            if (selected == null || selected.Value.Width < 12 || selected.Value.Height < 12)
+                return null;
+
+            var rect = selected.Value;
+            byte[] cropped = CropBgra32(fullBgra, bounds.Width, rect.X, rect.Y, rect.Width, rect.Height);
+            return EncodeCapturedScreen(cropped, rect.Width, rect.Height);
         }
         catch
         {
@@ -301,70 +136,49 @@ public static class ScreenVisionHelper
         }
     }
 
-    private static WinForms.Screen ResolveMonitorForWindow(Window window)
+    private static MonitorDescriptor ResolveMonitorForWindow(Window window)
     {
         try
         {
             var src = PresentationSource.FromVisual(window);
             double sx = src?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
             double sy = src?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
-            var pt = new System.Drawing.Point(
-                (int)Math.Round((window.Left + window.Width * 0.5) * sx),
-                (int)Math.Round((window.Top + 40) * sy));
-            return WinForms.Screen.FromPoint(pt);
+            int px = (int)Math.Round((window.Left + window.Width * 0.5) * sx);
+            int py = (int)Math.Round((window.Top + 40) * sy);
+            return NativeDesktopUtil.GetMonitorFromPoint(px, py);
         }
         catch
         {
-            return WinForms.Screen.PrimaryScreen ?? WinForms.Screen.AllScreens[0];
+            return NativeDesktopUtil.GetPrimaryMonitor();
         }
     }
 
-    private static Bitmap? CaptureRawBitmap(int x, int y, int width, int height)
+    private static CapturedScreen? CaptureRectangle(int x, int y, int width, int height, int maxDim = 1536, int quality = 80, bool createThumbnail = true)
     {
-        try
-        {
-            var bmp = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
-            using var g = Graphics.FromImage(bmp);
-            g.CopyFromScreen(x, y, 0, 0, new System.Drawing.Size(width, height), CopyPixelOperation.SourceCopy);
-            return bmp;
-        }
-        catch { return null; }
+        byte[]? bgra = NativeDesktopUtil.CaptureScreenBgra32(x, y, width, height);
+        return bgra != null ? EncodeCapturedScreen(bgra, width, height, maxDim, quality, createThumbnail) : null;
     }
 
-    private static CapturedScreen? CaptureRectangle(int x, int y, int width, int height)
+    private static byte[] CropBgra32(byte[] src, int srcWidth, int x, int y, int w, int h)
     {
-        using var bmp = CaptureRawBitmap(x, y, width, height);
-        return bmp != null ? EncodeJpegAndThumbnail(bmp) : null;
+        byte[] dst = new byte[w * h * 4];
+        int srcStride = srcWidth * 4;
+        int dstStride = w * 4;
+        for (int row = 0; row < h; row++)
+        {
+            Buffer.BlockCopy(src, (y + row) * srcStride + x * 4, dst, row * dstStride, dstStride);
+        }
+        return dst;
     }
 
-    private static CapturedScreen EncodeJpegAndThumbnail(Bitmap source)
+    private static CapturedScreen EncodeCapturedScreen(byte[] bgra, int width, int height, int maxDim = 1536, int quality = 80, bool createThumbnail = true)
     {
-        const int maxDim = 1536;
-        Bitmap toEncode = source;
-        bool disposeEncoded = false;
+        var (bytes, encW, encH) = NativeDesktopUtil.EncodeBgraToJpeg(bgra, width, height, maxDim: maxDim, quality: quality);
 
-        if (source.Width > maxDim || source.Height > maxDim)
+        BitmapImage thumb;
+        if (createThumbnail)
         {
-            double scale = Math.Min((double)maxDim / source.Width, (double)maxDim / source.Height);
-            int nw = Math.Max(1, (int)Math.Round(source.Width * scale));
-            int nh = Math.Max(1, (int)Math.Round(source.Height * scale));
-            toEncode = new Bitmap(nw, nh, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
-            using var g = Graphics.FromImage(toEncode);
-            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            g.DrawImage(source, 0, 0, nw, nh);
-            disposeEncoded = true;
-        }
-
-        try
-        {
-            using var ms = new MemoryStream();
-            var jpgCodec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
-            using var encParams = new EncoderParameters(1);
-            encParams.Param[0] = new EncoderParameter(Encoder.Quality, 80L);
-            toEncode.Save(ms, jpgCodec, encParams);
-            byte[] bytes = ms.ToArray();
-
-            var thumb = new BitmapImage();
+            thumb = new BitmapImage();
             using (var thumbMs = new MemoryStream(bytes))
             {
                 thumb.BeginInit();
@@ -374,31 +188,18 @@ public static class ScreenVisionHelper
                 thumb.EndInit();
                 thumb.Freeze();
             }
-
-            return new CapturedScreen(bytes, thumb, toEncode.Width, toEncode.Height);
         }
-        finally
+        else
         {
-            if (disposeEncoded) toEncode.Dispose();
+            thumb = new BitmapImage();
         }
+
+        return new CapturedScreen(bytes, thumb, encW, encH);
     }
 
-    private static Rectangle? ShowRegionOverlay(Bitmap frozenScreen, Rectangle screenBounds)
+    private static Rectangle? ShowRegionOverlay(BitmapSource bgImg, Rectangle screenBounds)
     {
         Rectangle? result = null;
-        BitmapImage bgImg;
-        using (var ms = new MemoryStream())
-        {
-            frozenScreen.Save(ms, ImageFormat.Bmp);
-            ms.Position = 0;
-            bgImg = new BitmapImage();
-            bgImg.BeginInit();
-            bgImg.StreamSource = ms;
-            bgImg.CacheOption = BitmapCacheOption.OnLoad;
-            bgImg.EndInit();
-            bgImg.Freeze();
-        }
-
         var overlay = new Window
         {
             WindowStyle = WindowStyle.None,
@@ -463,14 +264,12 @@ public static class ScreenVisionHelper
         {
             if (!dragging) return;
             var cur = e.GetPosition(canvas);
-            double x = Math.Min(startPt.X, cur.X);
-            double y = Math.Min(startPt.Y, cur.Y);
-            Canvas.SetLeft(selRect, x);
-            Canvas.SetTop(selRect, y);
+            Canvas.SetLeft(selRect, Math.Min(startPt.X, cur.X));
+            Canvas.SetTop(selRect, Math.Min(startPt.Y, cur.Y));
             selRect.Width = Math.Abs(cur.X - startPt.X);
             selRect.Height = Math.Abs(cur.Y - startPt.Y);
         };
-        overlay.MouseLeftButtonUp += (_, e) =>
+        overlay.MouseLeftButtonUp += (_, _) =>
         {
             if (!dragging) return;
             dragging = false;
@@ -479,10 +278,10 @@ public static class ScreenVisionHelper
             var src = PresentationSource.FromVisual(overlay);
             double sx = src?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
             double sy = src?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
-            int rx = Math.Clamp((int)Math.Round(Canvas.GetLeft(selRect) * sx), 0, frozenScreen.Width - 1);
-            int ry = Math.Clamp((int)Math.Round(Canvas.GetTop(selRect) * sy), 0, frozenScreen.Height - 1);
-            int rw = Math.Clamp((int)Math.Round(selRect.Width * sx), 0, frozenScreen.Width - rx);
-            int rh = Math.Clamp((int)Math.Round(selRect.Height * sy), 0, frozenScreen.Height - ry);
+            int rx = Math.Clamp((int)Math.Round(Canvas.GetLeft(selRect) * sx), 0, screenBounds.Width - 1);
+            int ry = Math.Clamp((int)Math.Round(Canvas.GetTop(selRect) * sy), 0, screenBounds.Height - 1);
+            int rw = Math.Clamp((int)Math.Round(selRect.Width * sx), 0, screenBounds.Width - rx);
+            int rh = Math.Clamp((int)Math.Round(selRect.Height * sy), 0, screenBounds.Height - ry);
             result = new Rectangle(rx, ry, rw, rh);
             overlay.Close();
         };

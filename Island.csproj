@@ -2,23 +2,26 @@
 	<PropertyGroup>
 		<OutputType>WinExe</OutputType>
 		<TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
-		<Version>4.3.0</Version>
-		<AssemblyVersion>4.3.0.0</AssemblyVersion>
-		<FileVersion>4.3.0.0</FileVersion>
+		<Version>5.0.0</Version>
+		<AssemblyVersion>5.0.0.0</AssemblyVersion>
+		<FileVersion>5.0.0.0</FileVersion>
 		<Product>Windows Island</Product>
 		<Description>Native Windows Dynamic Island</Description>
 		<ApplicationIcon>favicon.ico</ApplicationIcon>
 		<SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>
 		<Nullable>enable</Nullable>
 		<UseWPF>true</UseWPF>
-		<UseWindowsForms>true</UseWindowsForms>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 		<ApplicationManifest>app.manifest</ApplicationManifest>
 	</PropertyGroup>
 	<ItemGroup>
+      <Compile Remove="Tests\**" />
+      <EmbeddedResource Remove="Tests\**" />
+      <None Remove="Tests\**" />
+      <Page Remove="Tests\**" />
       <EmbeddedResource Include="ThirdPartyNotices.txt" />
 	  <PackageReference Include="MailKit" Version="5.1.0" />
-	  <PackageReference Include="NAudio" Version="2.2.0" />
-	  <PackageReference Include="System.Management" Version="10.0.14" />
+	  <PackageReference Include="NAudio.Wasapi" Version="22.0.0" />
+	  <PackageReference Include="NAudio.WinMM" Version="2.2.0" />
 	</ItemGroup>
 </Project>

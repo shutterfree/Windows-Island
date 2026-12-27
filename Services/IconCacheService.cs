@@ -6,7 +6,6 @@ using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using Drawing = System.Drawing;
 
 namespace Island.Services;
 
@@ -117,12 +116,20 @@ public sealed class IconCacheService
             string exePath = Environment.ProcessPath ?? "";
             if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
             {
-                using var icon = Drawing.Icon.ExtractAssociatedIcon(exePath);
-                if (icon != null)
+                var shinfo = new SHFILEINFO();
+                SHGetFileInfo(exePath, 0, out shinfo, (uint)Marshal.SizeOf<SHFILEINFO>(), SHGFI_ICON | SHGFI_LARGEICON);
+                if (shinfo.hIcon != IntPtr.Zero)
                 {
-                    var bmp = Imaging.CreateBitmapSourceFromHIcon(icon.Handle, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
-                    bmp.Freeze();
-                    return bmp;
+                    try
+                    {
+                        var bmp = Imaging.CreateBitmapSourceFromHIcon(shinfo.hIcon, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                        bmp.Freeze();
+                        return bmp;
+                    }
+                    finally
+                    {
+                        DestroyIcon(shinfo.hIcon);
+                    }
                 }
             }
         }

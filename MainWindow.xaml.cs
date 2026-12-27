@@ -15,9 +15,8 @@ using System.Windows.Media.Effects;
 using System.Windows.Threading;
 using Island.Rendering;
 using Island.Services;
+using Island.Services.OpenSky;
 using NAudio.Wave;
-using WinForms = System.Windows.Forms;
-using Drawing = System.Drawing;
 
 namespace Island;
 
@@ -55,8 +54,8 @@ public partial class MainWindow : Window
     private const double HardwareAlertHeight = 46;
     private const double DropZoneWidth = 340;
     private const double DropZoneHeight = 76;
-    private const double AiAgentWidth = 356;
-    private const double AiAgentHeight = 54;
+    private const double AiAgentWidth = 388;
+    private const double AiAgentHeight = 56;
     private const double ApprovalWidth = 396;
     private const double ApprovalHeight = 70;
     private const double OtpWidth = 378;
@@ -78,13 +77,21 @@ public partial class MainWindow : Window
     private const int WM_CLIPBOARDUPDATE = 0x031D;
     private const int WM_HOTKEY = 0x0312;
     private const int HOTKEY_SUMMON_ID = 0x4953;
+    private const int HOTKEY_VOICE_ID = 0x4954;
     private const uint MOD_ALT = 0x0001;
+    private const uint MOD_SHIFT = 0x0004;
     private const uint MOD_NOREPEAT = 0x4000;
     private const uint VK_SPACE = 0x20;
     private const int VK_LBUTTON = 0x01;
 
     [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    private static readonly IntPtr HWND_TOPMOST = new(-1);
+    private const uint SWP_NOSIZE = 0x0001;
+    private const uint SWP_NOMOVE = 0x0002;
+    private const uint SWP_NOACTIVATE = 0x0010;
+    private const uint SWP_SHOWWINDOW = 0x0040;
     [DllImport("user32.dll", SetLastError = true)] private static extern bool AddClipboardFormatListener(IntPtr hwnd);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
@@ -130,19 +137,34 @@ public partial class MainWindow : Window
     private readonly AiAssistantService _ai = new();
     private readonly McpClientService _mcp = new();
     private readonly IslandMcpServerService _mcpServer;
+    private readonly ApprovalQueueService _approvalQueue = new();
     private readonly MediaCoordinator _media = new();
     private readonly MessageIslandService _messages = new();
     private readonly MailMonitorService _mailMonitor = new();
     private readonly PrivacyMonitorService _privacyMonitor = new();
     private readonly DownloadMonitorService _downloadMonitor = new();
     private readonly BackdropCaptureService _backdropCapture = new();
+    private readonly OpenSkyDesktopAgent _openSky;
+    private readonly VoiceInputService _voiceInput = new();
 
-    // Win11 Fluent Acrylic rendering & spring animation
+    // Zero-layout-thrash GPU geometry morphing & spring animation
+    private readonly RectangleGeometry _shadowAmbientGeo = new();
+    private readonly RectangleGeometry _shadowContactGeo = new();
+    private readonly RectangleGeometry _hitGeo = new();
     private readonly RectangleGeometry _glassClip = new();
+    private readonly RectangleGeometry _rimGeo = new();
+    private readonly RectangleGeometry _innerRimGeo = new();
     private readonly RectangleGeometry _contentClip = new();
+    private double _glassHostW = L1IdleWidth;
+    private double _glassHostH = L1IdleHeight;
     private readonly IslandSpringEngine _spring;
     private bool _usingPanelDisplacementMap;
     private double _smoothedBackdropLuma = 0.25;
+    private bool _dawnBeaconAnimating;
+    private bool _lastPrivacyPeekShown;
+    private int _cachedBatteryPct = -1;
+    private bool _cachedBatteryCharging;
+    private double _cachedVolumePct = 50;
 
     // Timers (strictly demand-driven to keep idle CPU < 1%)
     private readonly DispatcherTimer _enterL2Timer;
@@ -162,23 +184,26 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _otpDismissTimer;
     private readonly DispatcherTimer _smartClipDismissTimer;
     private readonly DispatcherTimer _otpClipClearTimer;
+    private readonly DispatcherTimer _aiAgentDoneTimer;
+    private bool _aiAgentIsDoneBanner;
+    private string _aiAgentCurrentStepText = "";
 
     // Unified modern icon font (Windows equivalent of SF Symbols) & Apple HIG Dark Mode semantic tokens
     private static readonly FontFamily IconFontFamily = new("Segoe Fluent Icons, Segoe MDL2 Assets");
     private static readonly SolidColorBrush BrushTextPrimary = Freeze(new SolidColorBrush(Color.FromRgb(245, 245, 247)));
     private static readonly SolidColorBrush BrushTextSecondary = Freeze(new SolidColorBrush(Color.FromRgb(174, 174, 182))); // rgba(235,235,245,0.66) -> 7.5:1 on #1C1C1E
-    private static readonly SolidColorBrush BrushCardBg = Freeze(new SolidColorBrush(Color.FromArgb(216, 28, 28, 30)));      // Apple secondarySystemGroupedBackground dark
-    private static readonly SolidColorBrush BrushCardBorder = Freeze(new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)));
-    private static readonly SolidColorBrush BrushHoverBg = Freeze(new SolidColorBrush(Color.FromArgb(46, 120, 120, 128)));  // Apple fill-2 dark
-    private static readonly SolidColorBrush BrushAccent = Freeze(new SolidColorBrush(Color.FromRgb(10, 132, 255)));         // Apple systemBlue dark (focus, icons, radio states)
-    private static readonly SolidColorBrush BrushAccentFill = Freeze(new SolidColorBrush(Color.FromRgb(9, 116, 223)));      // Prominent CTA fill (4.71:1 with #FFFFFF)
-    private static readonly SolidColorBrush BrushAccentText = Freeze(new SolidColorBrush(Color.FromRgb(110, 178, 255)));    // High-legibility blue label/badge text (8.2:1 on #1C1C1E)
+    private static readonly SolidColorBrush BrushCardBg = Freeze(new SolidColorBrush(Color.FromArgb(16, 255, 255, 255)));        // Subtle elevated dark tint (~6% white)
+    private static readonly SolidColorBrush BrushCardBorder = Freeze(new SolidColorBrush(Color.FromArgb(18, 255, 255, 255)));    // Whisper hairline (~7% white)
+    private static readonly SolidColorBrush BrushHoverBg = Freeze(new SolidColorBrush(Color.FromArgb(28, 255, 255, 255)));       // Calm translucent hover
+    private static readonly SolidColorBrush BrushAccent = Freeze(new SolidColorBrush(Color.FromRgb(10, 132, 255)));              // Apple systemBlue dark (focus, icons, radio states)
+    private static readonly SolidColorBrush BrushAccentFill = Freeze(new SolidColorBrush(Color.FromRgb(9, 116, 223)));           // Prominent CTA fill (4.71:1 with #FFFFFF)
+    private static readonly SolidColorBrush BrushAccentText = Freeze(new SolidColorBrush(Color.FromRgb(110, 178, 255)));         // High-legibility blue label/badge text (8.2:1 on #1C1C1E)
     private static readonly SolidColorBrush BrushWeChat = Freeze(new SolidColorBrush(Color.FromRgb(7, 193, 96)));
     private static readonly SolidColorBrush BrushQQ = Freeze(new SolidColorBrush(Color.FromRgb(18, 183, 245)));
-    private static readonly SolidColorBrush BrushDanger = Freeze(new SolidColorBrush(Color.FromRgb(255, 69, 58)));          // Apple systemRed dark
-    private static readonly SolidColorBrush BrushDangerFill = Freeze(new SolidColorBrush(Color.FromRgb(215, 46, 37)));      // Destructive fill (5.1:1 with #FFFFFF)
-    private static readonly SolidColorBrush BrushNavSelected = Freeze(new SolidColorBrush(Color.FromArgb(52, 255, 255, 255)));
-    private static readonly SolidColorBrush BrushSegmentActiveBorder = Freeze(new SolidColorBrush(Color.FromArgb(52, 255, 255, 255)));
+    private static readonly SolidColorBrush BrushDanger = Freeze(new SolidColorBrush(Color.FromRgb(255, 69, 58)));               // Apple systemRed dark
+    private static readonly SolidColorBrush BrushDangerFill = Freeze(new SolidColorBrush(Color.FromRgb(215, 46, 37)));           // Destructive fill (5.1:1 with #FFFFFF)
+    private static readonly SolidColorBrush BrushNavSelected = Freeze(new SolidColorBrush(Color.FromArgb(38, 255, 255, 255)));
+    private static readonly SolidColorBrush BrushSegmentActiveBorder = Freeze(new SolidColorBrush(Color.FromArgb(28, 255, 255, 255)));
     private static readonly SolidColorBrush BrushDawnChalkPill = Freeze(new SolidColorBrush(Color.FromRgb(245, 245, 247)));
     private static readonly SolidColorBrush BrushDawnInk = Freeze(new SolidColorBrush(Color.FromRgb(12, 12, 14)));
 
@@ -188,9 +213,9 @@ public partial class MainWindow : Window
         EndPoint = new Point(0, 1),
         GradientStops = new GradientStopCollection
         {
-            new GradientStop(Color.FromArgb(46, 255, 255, 255), 0.0),
-            new GradientStop(Color.FromArgb(18, 255, 255, 255), 0.5),
-            new GradientStop(Color.FromArgb(28, 255, 255, 255), 1.0)
+            new GradientStop(Color.FromArgb(34, 255, 255, 255), 0.0),
+            new GradientStop(Color.FromArgb(12, 255, 255, 255), 0.5),
+            new GradientStop(Color.FromArgb(20, 255, 255, 255), 1.0)
         }
     });
 
@@ -200,16 +225,32 @@ public partial class MainWindow : Window
         EndPoint = new Point(1, 1),
         GradientStops = new GradientStopCollection
         {
-            new GradientStop(Color.FromArgb(184, 255, 255, 255), 0.0),
-            new GradientStop(Color.FromArgb(68, 255, 255, 255), 0.32),
-            new GradientStop(Color.FromArgb(24, 255, 255, 255), 0.62),
-            new GradientStop(Color.FromArgb(114, 255, 255, 255), 1.0)
+            new GradientStop(Color.FromArgb(108, 255, 255, 255), 0.0),
+            new GradientStop(Color.FromArgb(36, 255, 255, 255), 0.34),
+            new GradientStop(Color.FromArgb(16, 255, 255, 255), 0.65),
+            new GradientStop(Color.FromArgb(62, 255, 255, 255), 1.0)
+        }
+    });
+
+    private static readonly LinearGradientBrush InnerGlassRimBrush = Freeze(new LinearGradientBrush
+    {
+        StartPoint = new Point(0, 0),
+        EndPoint = new Point(0, 1),
+        GradientStops = new GradientStopCollection
+        {
+            new GradientStop(Color.FromArgb(38, 255, 255, 255), 0.0),
+            new GradientStop(Color.FromArgb(0, 255, 255, 255), 0.22),
+            new GradientStop(Color.FromArgb(0, 0, 0, 0), 0.78),
+            new GradientStop(Color.FromArgb(46, 0, 0, 0), 1.0)
         }
     });
 
     // State
     private IntPtr _hwnd;
     private IslandState _state = IslandState.L1;
+    private IslandState _activeCapsuleOwner = IslandState.L1;
+    private bool _hadL2MediaVisible;
+    private long _suppressEdgeWakeUntilMs;
     private string _currentPanelKey = "";
     private int _panelGeneration;
     private bool _isPointerOver;
@@ -219,6 +260,7 @@ public partial class MainWindow : Window
     private bool _isAutoHidden;
     private bool _sessionSnoozed;
     private bool _hotKeyRegistered;
+    private bool _voiceHotKeyRegistered;
     private bool _isShellDragTracking;
     private bool _isShellDragging;
     private int _dragStartScreenX;
@@ -238,10 +280,13 @@ public partial class MainWindow : Window
     private bool _aiIsStreaming;
     private string _latestAiAnswer = "";
     private bool _isStartupEnabled;
+    private ConfigService.StartupSyncResult? _startupSyncResult;
+    private Action? _hwAlertClickAction;
     private bool _isPomoRunning;
     private DateTime _pomoEndTime;
     private bool _l1WaveRunning;
     private long _l1WaveStartTicks = Stopwatch.GetTimestamp();
+    private DispatcherTimer? _l1WaveTimer;
 
     private MediaStateSnapshot _mediaState;
     private Color _currentAlbumAccent = Color.FromRgb(255, 69, 96);
@@ -250,10 +295,12 @@ public partial class MainWindow : Window
     private int _activeMessageBurstCount;
     private DateTime _notificationShownAtUtc = DateTime.MinValue;
     private HardwareAlertEvent? _activeHwAlert;
-    private TaskCompletionSource<(string Decision, string Reason)>? _externalApprovalTcs;
     private string _externalApprovalSource = "Antigravity";
+    private bool _approvalResolvedByUser;
     private MailMessageItem? _activeOtpMail;
     private string _lastAutoCopiedOtp = "";
+    private string? _savedClipboardBeforeOtp;
+    private int _otpClipClearRetries;
     private SmartClipboardSuggestion? _activeSmartClip;
     private string _ignoreNextClipboardText = "";
     private PrivacyIndicatorState _privacyState = new(false, false, false, "");
@@ -262,11 +309,18 @@ public partial class MainWindow : Window
     private WeatherInfo _currentWeather = new();
     private readonly List<string> _clipboardHistory = new();
     private bool _systemTickBusy;
+    private long _lastPanelInteractionMs;
+    private int _backdropTransientBusy;
 
-    // Music panel live references
+    // Music panel live references (support in-place incremental updates without full rebuild flash)
     private ProgressBar? _musicProgressBar;
     private TextBlock? _musicTimeText;
+    private TextBlock? _musicTotalTimeText;
     private TextBlock? _musicPlayGlyph;
+    private TextBlock? _musicTitleText;
+    private TextBlock? _musicArtistText;
+    private Border? _musicCoverBorder;
+    private Border? _musicTrackCard;
     private StackPanel? _lyricStack;
     private ScrollViewer? _lyricScroll;
     private Canvas? _visualizerCanvas;
@@ -276,7 +330,7 @@ public partial class MainWindow : Window
     private long _lastVisualizerTicks;
     private readonly double[] _spectrumBars = new double[28];
 
-    private WinForms.NotifyIcon? _notifyIcon;
+    private NativeTrayIcon? _trayIcon;
 
     public MainWindow()
     {
@@ -284,17 +338,30 @@ public partial class MainWindow : Window
 
         _sysMonitor = new SystemMonitorService();
         _fileShelf = new FileShelfService(_iconCache);
-        _mcpServer = new IslandMcpServerService(HandleIncomingMcpToolAsync, HandleIncomingApprovalRequestAsync);
+        _openSky = new OpenSkyDesktopAgent(this, () => _config.Current);
+        _mcpServer = new IslandMcpServerService(
+            HandleIncomingMcpToolAsync,
+            HandleIncomingApprovalRequestAsync,
+            IslandMcpServerService.DefaultPort,
+            () => _config.GetOrCreateMcpAuthToken(),
+            () => _config.Current.RequireMcpAuthToken);
         _mediaState = _media.CurrentSnapshot;
+        _startupSyncResult = _config.SyncStartupPathIfEnabled(forceOverwrite: App.ForceSyncStartup);
         _isStartupEnabled = _config.CheckStartup();
 
+        OuterShadowAmbient.Data = _shadowAmbientGeo;
+        OuterShadowContact.Data = _shadowContactGeo;
+        ShellHitPath.Data = _hitGeo;
         GlassClipHost.Clip = _glassClip;
+        InnerShadowPath.Data = _innerRimGeo;
+        InnerShadowPath.Stroke = InnerGlassRimBrush;
+        SpecularRimPath.Data = _rimGeo;
         CrispContentLayer.Clip = _contentClip;
+        ResizeGlassClipHost(L1IdleWidth, L1IdleHeight);
         _spring = new IslandSpringEngine(ApplySpringFrame, OnSpringSettled);
 
         BuildPanelNavigation();
         WireUiEvents();
-        InitTrayIcon();
 
         var exeBmp = IconCacheService.GetCurrentExeBitmapSource();
         if (exeBmp != null) Icon = exeBmp;
@@ -313,16 +380,16 @@ public partial class MainWindow : Window
         _leaveL2Timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
         _leaveL2Timer.Tick += (_, _) => { _leaveL2Timer.Stop(); if (!_isPointerOver && _state == IslandState.L2) TransitionToL1(); };
 
-        _clockTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        _clockTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
         _clockTimer.Tick += (_, _) => UpdateClock();
 
-        _backdropTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(320) };
+        _backdropTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
         _backdropTimer.Tick += (_, _) => RefreshBackdropIfNeeded();
 
         _systemTickTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-        _systemTickTimer.Tick += (_, _) => OnSystemTick();
+        _systemTickTimer.Tick += (_, _) => _ = OnSystemTickAsync();
 
-        _mediaRecoveryTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+        _mediaRecoveryTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
         _mediaRecoveryTimer.Tick += async (_, _) => await _media.RefreshAsync();
 
         _lyricTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
@@ -343,10 +410,10 @@ public partial class MainWindow : Window
         _panelToastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
         _panelToastTimer.Tick += (_, _) => { _panelToastTimer.Stop(); PanelInlineToast.Visibility = Visibility.Collapsed; };
 
-        _edgeWakeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(65) };
+        _edgeWakeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(90) };
         _edgeWakeTimer.Tick += (_, _) => CheckTopEdgeWake();
 
-        _fileDragPollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(110) };
+        _fileDragPollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(240) };
         _fileDragPollTimer.Tick += (_, _) => PollGlobalFileDrag();
         _fileDragPollTimer.Start();
 
@@ -357,21 +424,10 @@ public partial class MainWindow : Window
         _smartClipDismissTimer.Tick += (_, _) => DismissSmartClipCapsule();
 
         _otpClipClearTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(45) };
-        _otpClipClearTimer.Tick += (_, _) =>
-        {
-            _otpClipClearTimer.Stop();
-            try
-            {
-                if (!string.IsNullOrEmpty(_lastAutoCopiedOtp) && Clipboard.ContainsText() &&
-                    string.Equals(Clipboard.GetText().Trim(), _lastAutoCopiedOtp, StringComparison.Ordinal))
-                {
-                    _ignoreNextClipboardText = "";
-                    Clipboard.Clear();
-                }
-            }
-            catch { }
-            _lastAutoCopiedOtp = "";
-        };
+        _otpClipClearTimer.Tick += (_, _) => TryClearAutoCopiedOtp();
+
+        _aiAgentDoneTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.0) };
+        _aiAgentDoneTimer.Tick += (_, _) => DismissCompletedAiAgentCapsule();
 
         InitLiquidGlassPipeline();
 
@@ -402,7 +458,21 @@ public partial class MainWindow : Window
             }
             else if (e.Key == Key.Escape)
             {
-                if (_aiIsStreaming || _pendingApprovalTcs != null || _state == IslandState.AiAgent)
+                if (DismissAiPopoverIfOpen())
+                {
+                    e.Handled = true;
+                }
+                else if (_voiceInput.IsListening)
+                {
+                    _voiceInput.StopListening();
+                    e.Handled = true;
+                }
+                else if (_state == IslandState.AiAgent && _aiAgentIsDoneBanner && !_aiIsStreaming)
+                {
+                    DismissCompletedAiAgentCapsule();
+                    e.Handled = true;
+                }
+                else if (_aiIsStreaming || _pendingApprovalTcs != null || _state == IslandState.AiAgent)
                 {
                     CancelActiveAiRun();
                     e.Handled = true;
@@ -439,55 +509,91 @@ public partial class MainWindow : Window
         ApplyGlassThemeSettings();
     }
 
+    private bool IsLiveAcrylicActiveNow =>
+        _config.Current.ThemeMode == GlassThemeMode.Win11Acrylic &&
+        _backdropCapture.IsExclusionSupported &&
+        _state != IslandState.L1 &&
+        _state != IslandState.AiAgent &&
+        !_isAutoHidden &&
+        !_isFullScreenHidden;
+
+    private bool IsActiveComputerUseCapsule => _state == IslandState.AiAgent && !_aiAgentIsDoneBanner;
+
+    private void EnsureTopmostNoActivate()
+    {
+        if (_hwnd == IntPtr.Zero) return;
+        try { SetWindowPos(_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); } catch { }
+    }
+
+    private void ResizeGlassClipHost(double width, double height)
+    {
+        double w = Math.Clamp(Math.Ceiling(width), 120, L3Width);
+        double h = Math.Clamp(Math.Ceiling(height), 28, L3Height);
+        if (Math.Abs(_glassHostW - w) < 0.5 && Math.Abs(_glassHostH - h) < 0.5 &&
+            Math.Abs(GlassClipHost.Width - w) < 0.5 && Math.Abs(GlassClipHost.Height - h) < 0.5)
+            return;
+
+        _glassHostW = w;
+        _glassHostH = h;
+        GlassClipHost.Width = w;
+        GlassClipHost.Height = h;
+
+        double hostW = Width > 0 ? Width : 516.0;
+        double hostH = Height > 0 ? Height : 476.0;
+        double leftInWin = HostOuterPadX + (L3Width - w) * 0.5;
+        BackdropBrush.Viewbox = new Rect(leftInWin / hostW, HostOuterPadTop / hostH, w / hostW, h / hostH);
+    }
+
     private void ApplyGlassThemeSettings()
     {
         var cfg = _config.Current;
-        bool isAcrylic = cfg.ThemeMode == GlassThemeMode.Win11Acrylic;
-        // Respect user's HideFromCapture setting even in Win11Acrylic mode!
-        // When HideFromCapture == false, keep WDA_NONE at rest so screenshots/OBS capture the Island cleanly,
-        // and only exclude transiently for 1 DWM frame (~10ms, zero monitor flicker) during backdrop snapshots.
         if (_hwnd != IntPtr.Zero)
             _backdropCapture.SetCaptureExclusion(_hwnd, cfg.HideFromCapture);
 
+        SyncAcrylicSurfaceForCurrentState(triggerRefresh: true);
+    }
+
+    private void SyncAcrylicSurfaceForCurrentState(bool triggerRefresh = false)
+    {
+        var cfg = _config.Current;
+        bool isAcrylicTheme = cfg.ThemeMode == GlassThemeMode.Win11Acrylic;
+        bool liveAcrylic = IsLiveAcrylicActiveNow;
+
         if (_backdropTimer != null)
-            _backdropTimer.Interval = TimeSpan.FromMilliseconds(cfg.HideFromCapture ? 320 : 1600);
+            _backdropTimer.Interval = GetBackdropRefreshInterval();
 
-        bool acrylicActive = isAcrylic && _backdropCapture.IsExclusionSupported;
-
-        if (acrylicActive)
+        if (liveAcrylic)
         {
-            // Authentic Win11 Fluent Dark Acrylic: smooth Gaussian blur (ZERO refraction warp) + adaptive luminosity tint + micro-grain noise + 1px elevation rim
+            // Enable live Win11 Acrylic ONLY when expanded (L2/L3/capsules) so L1 idle stays <1% CPU
             LiquidGlassFilterLayer.Visibility = Visibility.Visible;
             LiquidGlassFilterLayer.Effect = null;
             FallbackBaseLayer.Background = Freeze(new SolidColorBrush(Color.FromArgb(215, 24, 25, 29)));
-            AcrylicNoiseLayer.Opacity = 0.036;
-            TopSheenOverlay.Opacity = 1.0;
+            AcrylicNoiseLayer.Visibility = Visibility.Visible;
+            AcrylicNoiseLayer.Opacity = 0.028;
+            TopSheenOverlay.Opacity = 0.85;
             ApplyAdaptiveGlassReadability(_smoothedBackdropLuma, immediate: true);
-            InnerShadowBorder.Opacity = 0.55;
-            SpecularRimBorder.BorderBrush = LiquidGlassRimBrush;
+            InnerShadowPath.Opacity = 0.48;
+            SpecularRimPath.Stroke = LiquidGlassRimBrush;
             RimOverlayLayer.Opacity = 1.0;
-        }
-        else // PureBlack: authentic macOS / iPhone pitch black Dynamic Island with Live Activity tinted keyline
-        {
-            LiquidGlassFilterLayer.Visibility = Visibility.Collapsed;
-            LiquidGlassFilterLayer.Effect = null;
-            FallbackBaseLayer.Background = Freeze(new SolidColorBrush(Color.FromRgb(7, 7, 9)));
-            GlassTintScrim.Opacity = 0;
-            AcrylicNoiseLayer.Opacity = 0;
-            TopSheenOverlay.Opacity = 0.62;
-            InnerShadowBorder.Opacity = 0;
-            RimOverlayLayer.Opacity = 1.0;
-            UpdateDynamicKeyline();
-        }
 
-        if (acrylicActive && !_isFullScreenHidden)
-        {
             if (_backdropTimer != null && !_backdropTimer.IsEnabled) _backdropTimer.Start();
-            RefreshBackdropNow();
+            if (triggerRefresh) RefreshBackdropNow();
         }
         else
         {
+            // PureBlack OR collapsed L1 in Acrylic mode: crisp dark surface, zero backdrop capture or noise tiling
+            LiquidGlassFilterLayer.Visibility = Visibility.Collapsed;
+            LiquidGlassFilterLayer.Effect = null;
+            FallbackBaseLayer.Background = Freeze(new SolidColorBrush(
+                isAcrylicTheme ? Color.FromArgb(234, 18, 19, 23) : Color.FromRgb(6, 6, 8)));
+            GlassTintScrim.Opacity = 0;
+            AcrylicNoiseLayer.Opacity = 0;
+            AcrylicNoiseLayer.Visibility = Visibility.Collapsed;
+            TopSheenOverlay.Opacity = isAcrylicTheme ? 0.65 : 0.52;
+            InnerShadowPath.Opacity = 0;
+            RimOverlayLayer.Opacity = 1.0;
             _backdropTimer?.Stop();
+            UpdateDynamicKeyline();
         }
     }
 
@@ -520,7 +626,7 @@ public partial class MainWindow : Window
     {
         if (_config.Current.ThemeMode == GlassThemeMode.Win11Acrylic && _backdropCapture.IsExclusionSupported)
         {
-            SpecularRimBorder.BorderBrush = LiquidGlassRimBrush;
+            SpecularRimPath.Stroke = LiquidGlassRimBrush;
             return;
         }
 
@@ -532,7 +638,9 @@ public partial class MainWindow : Window
         else if (_state == IslandState.SmartClip && _activeSmartClip != null)
             tint = _activeSmartClip.AccentColor;
         else if (_state == IslandState.AiAgent)
-            tint = Color.FromRgb(10, 132, 255);
+            tint = _aiAgentIsDoneBanner ? Color.FromRgb(48, 209, 88) : Color.FromRgb(255, 159, 10);
+        else if (_config.Current.ComputerUseMode && ((_state == IslandState.L3 && _currentPanelKey == "AI") || _state == IslandState.L2))
+            tint = Color.FromRgb(255, 159, 10);
         else if (_state == IslandState.Notification && _activeMessage != null)
             tint = _activeMessage.Source switch
             {
@@ -549,20 +657,20 @@ public partial class MainWindow : Window
 
         if (!tint.HasValue)
         {
-            SpecularRimBorder.BorderBrush = PureBlackRimBrush;
+            SpecularRimPath.Stroke = PureBlackRimBrush;
             return;
         }
 
         Color c = tint.Value;
-        SpecularRimBorder.BorderBrush = Freeze(new LinearGradientBrush
+        SpecularRimPath.Stroke = Freeze(new LinearGradientBrush
         {
             StartPoint = new Point(0, 0),
             EndPoint = new Point(0, 1),
             GradientStops = new GradientStopCollection
             {
-                new GradientStop(Color.FromArgb(92, c.R, c.G, c.B), 0.0),
-                new GradientStop(Color.FromArgb(36, c.R, c.G, c.B), 0.5),
-                new GradientStop(Color.FromArgb(54, c.R, c.G, c.B), 1.0)
+                new GradientStop(Color.FromArgb(68, c.R, c.G, c.B), 0.0),
+                new GradientStop(Color.FromArgb(24, c.R, c.G, c.B), 0.5),
+                new GradientStop(Color.FromArgb(40, c.R, c.G, c.B), 1.0)
             }
         });
     }
@@ -578,6 +686,7 @@ public partial class MainWindow : Window
     {
         PositionHost();
         UpdateClock();
+        SyncL2ComputerUseVisual();
         IdleWeatherIconHost.Content = CreateWeatherVectorIcon(_currentWeather.CurrentCode, 14);
         L2WeatherIconHost.Content = CreateWeatherVectorIcon(_currentWeather.CurrentCode, 15);
         _spring.SnapTo(L1IdleWidth, L1IdleHeight, L1IdleHeight / 2.0, 0, 0, 0);
@@ -609,7 +718,9 @@ public partial class MainWindow : Window
         _mailMonitor.OtpArrived += OnMailOtpArrived;
         _mailMonitor.EmailArrived += OnMailArrived;
         _mailMonitor.StatusChanged += OnMailStatusChanged;
+        _mailMonitor.WatermarkUpdated += OnMailWatermarkUpdated;
         _mailMonitor.Restart(_config.Current.MailAccounts);
+        _approvalQueue.ActiveChanged += OnExternalApprovalQueueChanged;
 
         _privacyMonitor.Enabled = _config.Current.PrivacyIndicatorEnabled;
         _privacyMonitor.StateChanged += OnPrivacyStateChanged;
@@ -633,12 +744,76 @@ public partial class MainWindow : Window
         UpdateAutoHideVisibility();
 
         // Briefly pop a crisp startup confirmation capsule so the user always sees launch feedback even in Auto-Hide mode
+        string startupTitle = "灵动岛已就绪";
+        string startupSubtitle = _config.Current.AutoHideEnabled ? "移到顶边或按 Alt+Space 唤出" : "按 Alt+Space 随时问 AI";
+        Color startupAccent = Color.FromRgb(10, 132, 255);
+        if (!string.IsNullOrWhiteSpace(App.UpdatedFromVersion))
+        {
+            startupTitle = $"已更新至 v{AppUpdateService.CurrentVersionDisplay}";
+            startupSubtitle = _startupSyncResult?.Migrated == true ? "已同步更新开机自启动" : "新版本已无缝启动";
+            startupAccent = Color.FromRgb(48, 209, 88);
+        }
+        else if (App.TookOverOlderInstance || _startupSyncResult?.Migrated == true)
+        {
+            startupTitle = $"灵动岛 v{AppUpdateService.CurrentVersionDisplay}";
+            startupSubtitle = _startupSyncResult?.Migrated == true ? "已接管旧版并更新开机自启动" : "已接管旧版运行实例";
+            startupAccent = Color.FromRgb(48, 209, 88);
+        }
+
         ShowHardwareMicroAlert(new HardwareAlertEvent(
             HardwareAlertKind.PowerPluggedIn,
             "\uE734",
-            "灵动岛已就绪",
-            _config.Current.AutoHideEnabled ? "移至顶边或按 Alt+Space 随时召唤" : "悬停展开快捷栏 · 按 Alt+Space 问 AI",
-            Color.FromRgb(10, 132, 255)), customDurationSec: 2.6);
+            startupTitle,
+            startupSubtitle,
+            startupAccent), customDurationSec: 2.6);
+
+        // Gently pre-warm UIA worker & local Antigravity ACP daemon in background after startup settles
+        _ = Task.Delay(1800).ContinueWith(_ =>
+        {
+            var c = _config.Current;
+            if (c.ComputerUseMode && c.DesktopControlEnabled)
+                UiaWorkerHost.PrewarmWorker();
+            if (c.AiProvider == AiProviderMode.AntigravityCli)
+                AntigravityCliClient.PrewarmAsync(c.GetEffectiveAntigravityModelId());
+        });
+
+        // Optional silent daily update check (runs 8s after launch, max once per 24h, never auto-downloads)
+        _ = RunSilentDailyUpdateCheckAsync();
+    }
+
+    private async Task RunSilentDailyUpdateCheckAsync()
+    {
+        try
+        {
+            await Task.Delay(8000);
+            if (!_config.Current.AutoCheckUpdates) return;
+            long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (nowUnix - _config.Current.LastUpdateCheckUnixUtc < 86_400) return;
+
+            var result = await AppUpdateService.CheckForUpdateAsync(_config.Current.UpdateGitHubRepo);
+            if (!result.Success) return;
+
+            _config.Current.LastUpdateCheckUnixUtc = nowUnix;
+            _config.Save();
+
+            if (result.HasUpdate && result.Latest != null &&
+                !string.Equals(result.Latest.TagName, _config.Current.SkippedUpdateVersion, StringComparison.OrdinalIgnoreCase))
+            {
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    _lastUpdateCheck = result;
+                    ShowHardwareMicroAlert(new HardwareAlertEvent(
+                        HardwareAlertKind.PowerPluggedIn,
+                        "\uE896",
+                        $"发现新版本 {result.Latest.TagName}",
+                        "点击前往设置下载更新",
+                        Color.FromRgb(10, 132, 255)),
+                        customDurationSec: 5.5,
+                        onClick: OpenSettingsUpdateSection);
+                });
+            }
+        }
+        catch { }
     }
 
     private void OnExternalWakeRequested()
@@ -664,9 +839,11 @@ public partial class MainWindow : Window
 
         var source = HwndSource.FromHwnd(_hwnd);
         source?.AddHook(WndProc);
+        InitTrayIcon();
         AddClipboardFormatListener(_hwnd);
         _messages.RegisterShellHook(_hwnd);
         _hotKeyRegistered = RegisterHotKey(_hwnd, HOTKEY_SUMMON_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE);
+        _voiceHotKeyRegistered = RegisterHotKey(_hwnd, HOTKEY_VOICE_ID, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_SPACE);
     }
 
     protected override void OnClosed(EventArgs e)
@@ -675,6 +852,7 @@ public partial class MainWindow : Window
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         App.ExternalWakeRequested -= OnExternalWakeRequested;
         if (_hotKeyRegistered && _hwnd != IntPtr.Zero) UnregisterHotKey(_hwnd, HOTKEY_SUMMON_ID);
+        if (_voiceHotKeyRegistered && _hwnd != IntPtr.Zero) UnregisterHotKey(_hwnd, HOTKEY_VOICE_ID);
         RemoveClipboardFormatListener(_hwnd);
 
         _enterL2Timer.Stop();
@@ -693,11 +871,17 @@ public partial class MainWindow : Window
         _otpDismissTimer.Stop();
         _smartClipDismissTimer.Stop();
         _otpClipClearTimer.Stop();
-        _externalApprovalTcs?.TrySetResult(("fallback", "Island closed"));
+        _aiAgentDoneTimer.Stop();
+        _approvalQueue.ActiveChanged -= OnExternalApprovalQueueChanged;
+        _mailMonitor.WatermarkUpdated -= OnMailWatermarkUpdated;
+        _approvalQueue.Dispose();
         _aiStreamCts?.Cancel();
+        _whisperDownloadCts?.Cancel();
+        _whisperDownloadCts?.Dispose();
 
         StopAudioVisualizer();
         StopL1WaveAnimation();
+        StopAiThinkingDotsAnimation();
         _hwAlerts.Dispose();
         _mailMonitor.Dispose();
         _privacyMonitor.Dispose();
@@ -708,23 +892,35 @@ public partial class MainWindow : Window
         _media.Dispose();
         _messages.Dispose();
         _sysMonitor.Dispose();
+        _voiceInput.Dispose();
+        CancelUpdateDownload();
+        _openSky.Dispose();
+        AntigravityCliClient.DisposeWarmSession();
+        UiaWorkerHost.DisposeWarmWorker();
         _backdropCapture.Dispose();
 
-        if (_notifyIcon != null)
-        {
-            _notifyIcon.Visible = false;
-            _notifyIcon.Dispose();
-            _notifyIcon = null;
-        }
+        _trayIcon?.Dispose();
+        _trayIcon = null;
         base.OnClosed(e);
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (msg == NativeTrayIcon.WmTrayIcon && _trayIcon != null && _trayIcon.HandleWindowMessage(msg, lParam))
+        {
+            handled = true;
+            return IntPtr.Zero;
+        }
         if (msg == WM_HOTKEY && wParam.ToInt32() == HOTKEY_SUMMON_ID)
         {
             handled = true;
             OnGlobalSummonHotkey();
+            return IntPtr.Zero;
+        }
+        if (msg == WM_HOTKEY && wParam.ToInt32() == HOTKEY_VOICE_ID)
+        {
+            handled = true;
+            OnGlobalVoiceHotkey();
             return IntPtr.Zero;
         }
         if (_messages.ShellHookMessageId != 0 && (uint)msg == _messages.ShellHookMessageId)
@@ -741,6 +937,12 @@ public partial class MainWindow : Window
                     string text = Clipboard.GetText().Trim();
                     if (!string.IsNullOrEmpty(text))
                     {
+                        // Check internal/OTP ignore marker BEFORE recording clipboard history so OTPs never leak into history
+                        if (!string.IsNullOrEmpty(_ignoreNextClipboardText) && string.Equals(text, _ignoreNextClipboardText, StringComparison.Ordinal))
+                        {
+                            _ignoreNextClipboardText = "";
+                            return IntPtr.Zero;
+                        }
                         if (_config.Current.ClipboardHistory && (_clipboardHistory.Count == 0 || _clipboardHistory[0] != text))
                         {
                             _clipboardHistory.Insert(0, text);
@@ -748,10 +950,7 @@ public partial class MainWindow : Window
                         }
                         if (_config.Current.SmartClipboardEnabled)
                         {
-                            if (!string.IsNullOrEmpty(_ignoreNextClipboardText) && string.Equals(text, _ignoreNextClipboardText, StringComparison.Ordinal))
-                                _ignoreNextClipboardText = "";
-                            else
-                                HandleSmartClipboardText(text);
+                            HandleSmartClipboardText(text);
                         }
                     }
                 }
@@ -809,7 +1008,23 @@ public partial class MainWindow : Window
 
         MessageCardHost.MouseLeftButtonDown += (_, e) => { e.Handled = true; FocusActiveMessageAndDismiss(); };
         MessageCardHost.MouseRightButtonDown += (_, e) => { e.Handled = true; DismissActiveMessage(); };
+        HardwareAlertHost.MouseLeftButtonDown += (_, e) =>
+        {
+            var action = _hwAlertClickAction;
+            if (action == null) return;
+            e.Handled = true;
+            DismissHardwareAlert();
+            action();
+        };
         AiAgentStopBtn.Click += (_, _) => CancelActiveAiRun();
+        AiAgentTextZone.MouseLeftButtonDown += (_, e) =>
+        {
+            e.Handled = true;
+            _aiAgentDoneTimer.Stop();
+            _aiAgentIsDoneBanner = false;
+            OpenPanel("AI");
+            Activate();
+        };
 
         // Privacy 1-Click Mic Mute + L1 Live Activity Strip click
         PrivacyMuteBtn.Click += (_, _) =>
@@ -856,12 +1071,12 @@ public partial class MainWindow : Window
                 _otpDismissTimer.Start();
             }
         };
-        OtpCloseBtn.Click += (_, _) => DismissOtpCapsule();
-        OtpCapsuleHost.MouseRightButtonDown += (_, e) => { e.Handled = true; DismissOtpCapsule(); };
+        OtpCloseBtn.Click += (_, _) => DismissOtpCapsule(forceToL1: true);
+        OtpCapsuleHost.MouseRightButtonDown += (_, e) => { e.Handled = true; DismissOtpCapsule(forceToL1: true); };
 
         // Smart Clipboard Micro-Action Capsule buttons
         SmartClipActionBtn.Click += async (_, _) => await ExecuteSmartClipActionAsync();
-        SmartClipCloseBtn.Click += (_, _) => DismissSmartClipCapsule();
+        SmartClipCloseBtn.Click += (_, _) => DismissSmartClipCapsule(forceToL1: true);
 
         // L2 AI Quick Ask Bar events
         L2AiInput.TextChanged += (_, _) =>
@@ -887,6 +1102,11 @@ public partial class MainWindow : Window
         };
         L2VisionBtn.Click += async (_, _) => await CaptureScreenForAiAsync(regionMode: false);
         L2VisionBtn.MouseRightButtonUp += async (_, e) => { e.Handled = true; await CaptureScreenForAiAsync(regionMode: true); };
+        L2VoiceBtn.Click += async (_, _) => await ToggleVoiceInputAsync();
+        L2ComputerUseBtn.Click += (_, _) => ToggleComputerUseMode();
+        _voiceInput.ListeningChanged += OnVoiceListeningChanged;
+        _voiceInput.AudioLevelChanged += OnVoiceAudioLevelChanged;
+        _voiceInput.PartialTranscriptChanged += OnVoicePartialTranscriptChanged;
     }
 
     private static bool IsInteractiveDragExcluded(DependencyObject? source)
@@ -991,36 +1211,61 @@ public partial class MainWindow : Window
         UpdateAutoHideVisibility();
     }
 
-    private void UpdateAutoHideVisibility()
+    private bool ShouldAutoHideInL1(bool ignorePointerOver = false)
     {
         bool hideRequested = _sessionSnoozed || _config.Current.AutoHideEnabled;
         bool blockedByLiveL1 = !_sessionSnoozed && (_mediaState.IsPlaying || HasL1LiveActivity());
-        bool shouldHide = hideRequested &&
-                          _state == IslandState.L1 &&
-                          !_isPointerOver &&
-                          !blockedByLiveL1 &&
-                          _activeMessage == null &&
-                          _activeHwAlert == null &&
-                          _externalApprovalTcs == null &&
-                          _activeOtpMail == null &&
-                          _activeSmartClip == null &&
-                          !_isOsdVisible &&
-                          !_isFullScreenHidden;
+        return hideRequested &&
+               !blockedByLiveL1 &&
+               (ignorePointerOver || !_isPointerOver) &&
+               _activeMessage == null &&
+               _activeHwAlert == null &&
+               _approvalQueue.CurrentActive == null &&
+               _activeOtpMail == null &&
+               _activeSmartClip == null &&
+               !_isOsdVisible &&
+               !_isFullScreenHidden;
+    }
+
+    private void UpdateAutoHideVisibility()
+    {
+        bool shouldHide = _state == IslandState.L1 && ShouldAutoHideInL1();
 
         if (shouldHide != _isAutoHidden)
         {
             _isAutoHidden = shouldHide;
+            bool animate = SystemParameters.ClientAreaAnimation;
 
             if (shouldHide)
             {
                 SetClickThrough(true);
-                var slideOut = new DoubleAnimation(-46, TimeSpan.FromMilliseconds(210))
+                _backdropTimer.Stop();
+                StopL1WaveAnimation();
+                StopAudioVisualizer();
+                UpdateDawnBeaconState(false);
+                if (animate)
                 {
-                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
-                };
-                var fadeOut = new DoubleAnimation(0, TimeSpan.FromMilliseconds(180));
-                ShellSlideTransform.BeginAnimation(TranslateTransform.YProperty, slideOut);
-                Shell.BeginAnimation(OpacityProperty, fadeOut);
+                    var tuckEase = new QuinticEase { EasingMode = EasingMode.EaseIn };
+                    ShellSlideTransform.BeginAnimation(TranslateTransform.YProperty,
+                        new DoubleAnimation(-42, TimeSpan.FromMilliseconds(195)) { EasingFunction = tuckEase });
+                    ShellScaleTransform.BeginAnimation(ScaleTransform.ScaleYProperty,
+                        new DoubleAnimation(0.90, TimeSpan.FromMilliseconds(195)) { EasingFunction = tuckEase });
+                    ShellScaleTransform.BeginAnimation(ScaleTransform.ScaleXProperty,
+                        new DoubleAnimation(0.96, TimeSpan.FromMilliseconds(195)) { EasingFunction = tuckEase });
+                    Shell.BeginAnimation(OpacityProperty,
+                        new DoubleAnimation(0, TimeSpan.FromMilliseconds(160)) { EasingFunction = tuckEase });
+                }
+                else
+                {
+                    ShellSlideTransform.BeginAnimation(TranslateTransform.YProperty, null);
+                    ShellScaleTransform.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                    ShellScaleTransform.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                    Shell.BeginAnimation(OpacityProperty, null);
+                    ShellSlideTransform.Y = -42;
+                    ShellScaleTransform.ScaleY = 1.0;
+                    ShellScaleTransform.ScaleX = 1.0;
+                    Shell.Opacity = 0;
+                }
                 _edgeHoverSinceUtc = DateTime.MinValue;
                 if (!_edgeWakeTimer.IsEnabled) _edgeWakeTimer.Start();
             }
@@ -1028,13 +1273,31 @@ public partial class MainWindow : Window
             {
                 _edgeWakeTimer.Stop();
                 SetClickThrough(false);
-                var slideIn = new DoubleAnimation(0, TimeSpan.FromMilliseconds(220))
+                SyncAcrylicSurfaceForCurrentState(triggerRefresh: true);
+                if (animate)
                 {
-                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-                };
-                var fadeIn = new DoubleAnimation(1, TimeSpan.FromMilliseconds(160));
-                ShellSlideTransform.BeginAnimation(TranslateTransform.YProperty, slideIn);
-                Shell.BeginAnimation(OpacityProperty, fadeIn);
+                    var wakeEase = new QuinticEase { EasingMode = EasingMode.EaseOut };
+                    ShellSlideTransform.BeginAnimation(TranslateTransform.YProperty,
+                        new DoubleAnimation(0, TimeSpan.FromMilliseconds(240)) { EasingFunction = wakeEase });
+                    ShellScaleTransform.BeginAnimation(ScaleTransform.ScaleYProperty,
+                        new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = wakeEase });
+                    ShellScaleTransform.BeginAnimation(ScaleTransform.ScaleXProperty,
+                        new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = wakeEase });
+                    Shell.BeginAnimation(OpacityProperty,
+                        new DoubleAnimation(1, TimeSpan.FromMilliseconds(160)) { EasingFunction = wakeEase });
+                }
+                else
+                {
+                    ShellSlideTransform.BeginAnimation(TranslateTransform.YProperty, null);
+                    ShellScaleTransform.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                    ShellScaleTransform.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                    Shell.BeginAnimation(OpacityProperty, null);
+                    ShellSlideTransform.Y = 0;
+                    ShellScaleTransform.ScaleY = 1.0;
+                    ShellScaleTransform.ScaleX = 1.0;
+                    Shell.Opacity = 1;
+                }
+                UpdateL1WaveRunningState(_state == IslandState.L1 && _mediaState.IsPlaying && _activeMessage == null && !_isOsdVisible);
             }
         }
 
@@ -1095,7 +1358,11 @@ public partial class MainWindow : Window
                 ? Freeze(new SolidColorBrush(Color.FromArgb(110, 255, 69, 58)))
                 : Freeze(new SolidColorBrush(Color.FromArgb(100, 255, 159, 10))));
         PrivacyMicroPeekPill.Visibility = showPeek ? Visibility.Visible : Visibility.Collapsed;
-        PrivacyMicroPeekPill.BeginAnimation(OpacityProperty, new DoubleAnimation(showPeek ? 1.0 : 0.0, TimeSpan.FromMilliseconds(180)));
+        if (showPeek != _lastPrivacyPeekShown)
+        {
+            _lastPrivacyPeekShown = showPeek;
+            PrivacyMicroPeekPill.BeginAnimation(OpacityProperty, new DoubleAnimation(showPeek ? 1.0 : 0.0, TimeSpan.FromMilliseconds(180)));
+        }
 
         // 2. L2 inline 1-Click Mic Mute Pill
         PrivacyMuteBtn.Visibility = anyActive ? Visibility.Visible : Visibility.Collapsed;
@@ -1125,6 +1392,12 @@ public partial class MainWindow : Window
     private void CheckTopEdgeWake()
     {
         if (!_isAutoHidden || _isFullScreenHidden) { _edgeWakeTimer.Stop(); return; }
+        // Respect brief post-retract cooldown (e.g. immediately after approving/denying an MCP request)
+        if (Environment.TickCount64 < _suppressEdgeWakeUntilMs)
+        {
+            _edgeHoverSinceUtc = DateTime.MinValue;
+            return;
+        }
         // Do not wake while the user is dragging a window/scrollbar/selection across the top edge!
         if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)
         {
@@ -1190,7 +1463,7 @@ public partial class MainWindow : Window
         if (externalFileDrag)
         {
             _fileDragMissingSinceUtc = DateTime.MinValue;
-            if (!_isAutoFileDragPopped && _state != IslandState.DropZone && _state != IslandState.L3)
+            if (!_isAutoFileDragPopped && _state != IslandState.DropZone && _state != IslandState.L3 && !IsActiveComputerUseCapsule)
             {
                 _isAutoFileDragPopped = true;
                 _leaveL2Timer.Stop();
@@ -1266,11 +1539,11 @@ public partial class MainWindow : Window
     {
         try
         {
-            var screens = WinForms.Screen.AllScreens;
-            WinForms.Screen? target = null;
+            var screens = NativeDesktopUtil.GetAllMonitors();
+            MonitorDescriptor? target = null;
             if (!string.IsNullOrWhiteSpace(_config.Current.PreferredMonitor))
                 target = screens.FirstOrDefault(s => string.Equals(s.DeviceName, _config.Current.PreferredMonitor, StringComparison.OrdinalIgnoreCase));
-            target ??= WinForms.Screen.PrimaryScreen ?? screens.FirstOrDefault();
+            target ??= NativeDesktopUtil.GetPrimaryMonitor();
 
             if (target != null)
             {
@@ -1330,8 +1603,8 @@ public partial class MainWindow : Window
     {
         if (PanelPinButton == null || PanelPinGlyph == null) return;
         PanelPinButton.Background = _isPanelPinned
-            ? Freeze(new SolidColorBrush(Color.FromArgb(64, 10, 132, 255)))
-            : Freeze(new SolidColorBrush(Color.FromArgb(36, 120, 120, 128)));
+            ? Freeze(new SolidColorBrush(Color.FromArgb(52, 10, 132, 255)))
+            : Freeze(new SolidColorBrush(Color.FromArgb(18, 255, 255, 255)));
         PanelPinGlyph.Foreground = _isPanelPinned
             ? Freeze(new SolidColorBrush(Color.FromRgb(64, 156, 255)))
             : Freeze(new SolidColorBrush(Color.FromRgb(184, 184, 194)));
@@ -1340,23 +1613,27 @@ public partial class MainWindow : Window
 
     private void RefreshBackdropIfNeeded()
     {
-        if (_isFullScreenHidden || _isAutoHidden || Visibility != Visibility.Visible) return;
-        if (_config.Current.ThemeMode == GlassThemeMode.PureBlack) return;
-        if (_spring.IsAnimating) return; // Keep spring animation locked at 60fps; Viewbox updates smoothly
+        if (!IsLiveAcrylicActiveNow || Visibility != Visibility.Visible) return;
+        if (_spring.IsAnimating) return; // Keep spring animation locked at 60fps
+        if (Environment.TickCount64 - _lastPanelInteractionMs < 450) return; // Never capture during rapid clicks
         if (!_config.Current.HideFromCapture && SystemMonitorService.IsScreenshotToolForeground()) return;
         RefreshBackdropNow();
     }
 
     private void RefreshBackdropNow()
     {
-        if (!_backdropCapture.IsExclusionSupported || _isFullScreenHidden || !IsLoaded) return;
-        if (_config.Current.ThemeMode == GlassThemeMode.PureBlack) return;
+        if (!IsLiveAcrylicActiveNow || !IsLoaded) return;
+        if (_spring.IsAnimating || Environment.TickCount64 - _lastPanelInteractionMs < 220) return;
         if (!_config.Current.HideFromCapture && SystemMonitorService.IsScreenshotToolForeground()) return;
         _ = RefreshBackdropAsync();
     }
 
     private async Task RefreshBackdropAsync()
     {
+        if (System.Threading.Interlocked.CompareExchange(ref _backdropTransientBusy, 1, 0) != 0)
+            return;
+
+        bool appliedTransientExclude = false;
         try
         {
             var source = PresentationSource.FromVisual(this);
@@ -1368,15 +1645,23 @@ public partial class MainWindow : Window
             int physW = Math.Max(16, (int)Math.Round(Width * scaleX));
             int physH = Math.Max(16, (int)Math.Round(Height * scaleY));
 
-            // 0.5x logical resolution (~258x238): 4-9x faster BitBlt + blur, visually identical at sigma ~ 6.53
             int targetW = Math.Clamp((int)Math.Round(Width * 0.5), 64, 320);
             int targetH = Math.Clamp((int)Math.Round(Height * 0.5), 64, 320);
-            double blurSigma = Math.Clamp(_config.Current.BlurSigma, 1.5, 12.0);
+            double effectiveSigma = Math.Clamp(_config.Current.BlurSigma * 2.4, 6.0, 24.0);
             Rect activeViewbox = ComputeBackdropViewboxRect(_spring.Width.Value, _spring.Height.Value);
 
-            IntPtr transientHwnd = _config.Current.HideFromCapture ? IntPtr.Zero : _hwnd;
+            // Manage SetWindowDisplayAffinity STRICTLY on the UI thread (zero cross-thread DWM stalls!)
+            if (!_config.Current.HideFromCapture && _hwnd != IntPtr.Zero)
+            {
+                if (!_backdropCapture.SetCaptureExclusion(_hwnd, true))
+                    return;
+                appliedTransientExclude = true;
+                await Task.Delay(24);
+                if (!IsLiveAcrylicActiveNow || _spring.IsAnimating) return;
+            }
+
             var frame = await _backdropCapture.CaptureBackdropOffThreadAsync(
-                physX, physY, physW, physH, targetW, targetH, 18.0, activeViewbox, transientHwnd);
+                physX, physY, physW, physH, targetW, targetH, effectiveSigma, activeViewbox);
 
             if (frame == null || _config.Current.ThemeMode == GlassThemeMode.PureBlack) return;
 
@@ -1385,10 +1670,15 @@ public partial class MainWindow : Window
 
             if (!ReferenceEquals(BackdropBrush.ImageSource, bmp))
                 BackdropBrush.ImageSource = bmp;
-            UpdateBackdropViewbox(_spring.Width.Value, _spring.Height.Value);
             ApplyAdaptiveGlassReadability(frame.Luminance, immediate: false);
         }
         catch { }
+        finally
+        {
+            if (appliedTransientExclude && _hwnd != IntPtr.Zero && !_config.Current.HideFromCapture)
+                _backdropCapture.SetCaptureExclusion(_hwnd, false);
+            System.Threading.Interlocked.Exchange(ref _backdropTransientBusy, 0);
+        }
     }
 
     private Rect ComputeBackdropViewboxRect(double pillW, double pillH)
@@ -1410,144 +1700,277 @@ public partial class MainWindow : Window
         return new Rect(vx, vy, vw, vh);
     }
 
-    private void UpdateBackdropViewbox(double pillW, double pillH)
+    private void UpdateDawnBeaconState(bool shouldRun)
     {
-        BackdropBrush.Viewbox = ComputeBackdropViewboxRect(pillW, pillH);
+        bool active = shouldRun && !_isAutoHidden && !_isFullScreenHidden && SystemParameters.ClientAreaAnimation;
+        if (active == _dawnBeaconAnimating) return;
+        _dawnBeaconAnimating = active;
+
+        if (active)
+        {
+            var animX = new DoubleAnimation(0.84, 1.24, TimeSpan.FromMilliseconds(950))
+            {
+                AutoReverse = true,
+                RepeatBehavior = RepeatBehavior.Forever
+            };
+            var animY = new DoubleAnimation(0.84, 1.24, TimeSpan.FromMilliseconds(950))
+            {
+                AutoReverse = true,
+                RepeatBehavior = RepeatBehavior.Forever
+            };
+            DawnBeaconScale.BeginAnimation(ScaleTransform.ScaleXProperty, animX);
+            DawnBeaconScale.BeginAnimation(ScaleTransform.ScaleYProperty, animY);
+        }
+        else
+        {
+            DawnBeaconScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            DawnBeaconScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            DawnBeaconScale.ScaleX = 1.0;
+            DawnBeaconScale.ScaleY = 1.0;
+        }
     }
 
-    // Core per-frame spring update: ZERO panel/content re-layout, ZERO DropShadowEffect rasterization!
+    // Core per-frame spring update: 100% GPU geometry & clip morphing, ZERO Measure/Arrange layout thrash!
     private void ApplySpringFrame()
     {
         double w = Math.Max(120, _spring.Width.Value);
         double h = Math.Max(28, _spring.Height.Value);
         double r = Math.Clamp(_spring.CornerRadius.Value, 12, Math.Min(h * 0.5, 28));
-
-        ShellBody.Width = w;
-        ShellBody.Height = h;
-
-        var corner = new CornerRadius(r);
+        double leftInStage = (L3Width - w) * 0.5;
         double depthT = Math.Clamp((h - 36.0) / 384.0, 0.0, 1.0);
-        OuterShadowLayer.CornerRadius = new CornerRadius(r + 1);
-        OuterShadowRing2.CornerRadius = new CornerRadius(r + 2 + depthT * 1.5);
-        OuterShadowRing3.CornerRadius = new CornerRadius(r + 4 + depthT * 3.0);
-        OuterShadowRing4.CornerRadius = new CornerRadius(r + 6 + depthT * 4.5);
-        OuterShadowRing5.CornerRadius = new CornerRadius(r + 9 + depthT * 6.0);
-        OuterShadowRing2.Margin = new Thickness(-(2 + depthT * 1.5), 0, -(2 + depthT * 1.5), -(4 + depthT * 2.5));
-        OuterShadowRing3.Margin = new Thickness(-(4 + depthT * 3.0), 0, -(4 + depthT * 3.0), -(7 + depthT * 4.5));
-        OuterShadowRing4.Margin = new Thickness(-(6 + depthT * 4.5), -1, -(6 + depthT * 4.5), -(10 + depthT * 6.5));
-        OuterShadowRing5.Margin = new Thickness(-(9 + depthT * 6.0), -1, -(9 + depthT * 6.0), -(14 + depthT * 8.5));
-        InnerShadowBorder.CornerRadius = corner;
-        SpecularRimBorder.CornerRadius = corner;
 
-        _glassClip.Rect = new Rect(0, 0, w, h);
+        // 2-layer calibrated shadow (diffuse ambient + tight contact) updated purely on GPU RectangleGeometry
+        double ambPadX = 3.5 + depthT * 5.0;
+        double ambPadBottom = 6.0 + depthT * 7.5;
+        _shadowAmbientGeo.Rect = new Rect(leftInStage - ambPadX, 1.0, w + ambPadX * 2.0, h + ambPadBottom);
+        _shadowAmbientGeo.RadiusX = _shadowAmbientGeo.RadiusY = r + ambPadX * 0.85;
+
+        double conPadX = 1.0 + depthT * 1.2;
+        double conPadBottom = 2.0 + depthT * 2.5;
+        _shadowContactGeo.Rect = new Rect(leftInStage - conPadX, 0.5, w + conPadX * 2.0, h + conPadBottom);
+        _shadowContactGeo.RadiusX = _shadowContactGeo.RadiusY = r + conPadX;
+
+        // Shape exact pill hit-test region in 460x420 stage coordinates
+        _hitGeo.Rect = new Rect(leftInStage, 0, w, h);
+        _hitGeo.RadiusX = r;
+        _hitGeo.RadiusY = r;
+
+        // Clip per-state-sized GlassClipHost in its local coordinates (zero 460x420 idle overdraw!)
+        if (w > _glassHostW + 0.5 || h > _glassHostH + 0.5)
+            ResizeGlassClipHost(Math.Max(_glassHostW, w), Math.Max(_glassHostH, h));
+        double leftInGlass = (_glassHostW - w) * 0.5;
+        _glassClip.Rect = new Rect(leftInGlass, 0, w, h);
         _glassClip.RadiusX = r;
         _glassClip.RadiusY = r;
 
-        // Clip fixed-width CrispContentLayer to the exact animated pill bounds (zero child Measure/Arrange!)
-        double leftInStage = (L3Width - w) * 0.5;
+        _rimGeo.Rect = new Rect(leftInStage + 0.5, 0.5, Math.Max(1.0, w - 1.0), Math.Max(1.0, h - 1.0));
+        _rimGeo.RadiusX = _rimGeo.RadiusY = Math.Max(1.0, r - 0.5);
+
+        _innerRimGeo.Rect = new Rect(leftInStage + 1.5, 1.5, Math.Max(1.0, w - 3.0), Math.Max(1.0, h - 3.0));
+        _innerRimGeo.RadiusX = _innerRimGeo.RadiusY = Math.Max(1.0, r - 1.5);
+
+        // Clip fixed-width CrispContentLayer to the exact animated pill bounds
         _contentClip.Rect = new Rect(leftInStage, 0, w, h);
         _contentClip.RadiusX = r;
         _contentClip.RadiusY = r;
 
-        if (_config.Current.ThemeMode != GlassThemeMode.PureBlack)
+        static double SmoothStep01(double x)
         {
-            UpdateBackdropViewbox(w, h);
+            double t = Math.Clamp(x, 0.0, 1.0);
+            return t * t * (3.0 - 2.0 * t);
         }
 
+        bool animateMotion = SystemParameters.ClientAreaAnimation;
+
         double statusOp = Math.Clamp(_spring.StatusOpacity.Value, 0, 1);
-        StatusBarHost.Opacity = statusOp;
-        StatusBarHost.IsHitTestVisible = statusOp > 0.75;
+        double statusVis = SmoothStep01((statusOp - 0.14) / 0.86);
+        StatusBarHost.Opacity = statusVis;
+        StatusBarHost.IsHitTestVisible = statusOp > 0.72;
+        if (animateMotion)
+        {
+            double sScale = 0.97 + 0.03 * statusVis;
+            StatusBarScale.ScaleX = sScale;
+            StatusBarScale.ScaleY = sScale;
+            StatusBarSlide.Y = (1.0 - statusVis) * -3.5;
+        }
+        else
+        {
+            StatusBarScale.ScaleX = StatusBarScale.ScaleY = 1.0;
+            StatusBarSlide.Y = 0;
+        }
 
         double panelOp = Math.Clamp(_spring.PanelOpacity.Value, 0, 1);
-        PanelHost.Opacity = panelOp;
+        double panelVis = SmoothStep01((panelOp - 0.16) / 0.84);
+        PanelHost.Opacity = panelVis;
         PanelHost.Visibility = panelOp > 0.02 || _state == IslandState.L3 ? Visibility.Visible : Visibility.Collapsed;
         PanelHost.IsHitTestVisible = _state == IslandState.L3 && panelOp > 0.65;
+        if (animateMotion)
+        {
+            double pScale = 0.968 + 0.032 * panelVis;
+            PanelHostScale.ScaleX = pScale;
+            PanelHostScale.ScaleY = pScale;
+            PanelHostSlide.Y = (1.0 - panelVis) * -5.0;
+        }
+        else
+        {
+            PanelHostScale.ScaleX = PanelHostScale.ScaleY = 1.0;
+            PanelHostSlide.Y = 0;
+        }
 
         double msgOp = Math.Clamp(_spring.MessageOpacity.Value, 0, 1);
-        MessageCardHost.Opacity = msgOp;
-        MessageCardHost.Visibility = _activeMessage != null && msgOp > 0.02 && _state == IslandState.Notification
+        double msgVis = SmoothStep01((msgOp - 0.12) / 0.88);
+        if (msgOp <= 0.02 && _state is IslandState.L1 or IslandState.L2 or IslandState.L3)
+            _activeCapsuleOwner = IslandState.L1;
+
+        bool IsCapsuleRendered(IslandState capsuleState) =>
+            msgOp > 0.02 && (_state == capsuleState || (_state is IslandState.L1 or IslandState.L2 or IslandState.L3 && _activeCapsuleOwner == capsuleState));
+
+        MessageCardHost.Opacity = msgVis;
+        MessageCardHost.Visibility = IsCapsuleRendered(IslandState.Notification) && (_activeMessage != null || _state != IslandState.Notification)
             ? Visibility.Visible
             : Visibility.Collapsed;
         MessageCardHost.IsHitTestVisible = _state == IslandState.Notification && msgOp > 0.5;
 
-        HardwareAlertHost.Opacity = msgOp;
-        HardwareAlertHost.Visibility = _activeHwAlert != null && msgOp > 0.02 && _state == IslandState.HardwareAlert
+        HardwareAlertHost.Opacity = msgVis;
+        HardwareAlertHost.Visibility = IsCapsuleRendered(IslandState.HardwareAlert) && (_activeHwAlert != null || _state != IslandState.HardwareAlert)
             ? Visibility.Visible
             : Visibility.Collapsed;
 
-        DropZoneHost.Opacity = msgOp;
-        DropZoneHost.Visibility = msgOp > 0.02 && _state == IslandState.DropZone
+        DropZoneHost.Opacity = msgVis;
+        DropZoneHost.Visibility = IsCapsuleRendered(IslandState.DropZone)
             ? Visibility.Visible
             : Visibility.Collapsed;
 
-        AiAgentCapsuleHost.Opacity = msgOp;
-        AiAgentCapsuleHost.Visibility = msgOp > 0.02 && _state == IslandState.AiAgent
-            ? Visibility.Visible
-            : Visibility.Collapsed;
+        AiAgentCapsuleHost.Opacity = msgVis;
+        bool showAiAgent = IsCapsuleRendered(IslandState.AiAgent);
+        AiAgentCapsuleHost.Visibility = showAiAgent ? Visibility.Visible : Visibility.Collapsed;
         AiAgentCapsuleHost.IsHitTestVisible = _state == IslandState.AiAgent && msgOp > 0.5;
+        UpdateDawnBeaconState(_state == IslandState.AiAgent && showAiAgent && !_aiAgentIsDoneBanner);
 
-        ApprovalCapsuleHost.Opacity = msgOp;
-        ApprovalCapsuleHost.Visibility = msgOp > 0.02 && _state == IslandState.Approval
+        ApprovalCapsuleHost.Opacity = msgVis;
+        ApprovalCapsuleHost.Visibility = IsCapsuleRendered(IslandState.Approval)
             ? Visibility.Visible
             : Visibility.Collapsed;
         ApprovalCapsuleHost.IsHitTestVisible = _state == IslandState.Approval && msgOp > 0.5;
+        if (animateMotion)
+        {
+            double aScale = 0.96 + 0.04 * msgVis;
+            ApprovalCapsuleScale.ScaleX = aScale;
+            ApprovalCapsuleScale.ScaleY = aScale;
+        }
+        else
+        {
+            ApprovalCapsuleScale.ScaleX = ApprovalCapsuleScale.ScaleY = 1.0;
+        }
 
-        OtpCapsuleHost.Opacity = msgOp;
-        OtpCapsuleHost.Visibility = msgOp > 0.02 && _state == IslandState.Otp
+        OtpCapsuleHost.Opacity = msgVis;
+        OtpCapsuleHost.Visibility = IsCapsuleRendered(IslandState.Otp)
             ? Visibility.Visible
             : Visibility.Collapsed;
         OtpCapsuleHost.IsHitTestVisible = _state == IslandState.Otp && msgOp > 0.5;
 
-        SmartClipCapsuleHost.Opacity = msgOp;
-        SmartClipCapsuleHost.Visibility = msgOp > 0.02 && _state == IslandState.SmartClip
+        SmartClipCapsuleHost.Opacity = msgVis;
+        SmartClipCapsuleHost.Visibility = IsCapsuleRendered(IslandState.SmartClip)
             ? Visibility.Visible
             : Visibility.Collapsed;
         SmartClipCapsuleHost.IsHitTestVisible = _state == IslandState.SmartClip && msgOp > 0.5;
 
-        bool showL1Music = _state == IslandState.L1 && _mediaState.IsPlaying && _activeMessage == null && _activeHwAlert == null && !_isOsdVisible && statusOp < 0.25 && msgOp < 0.15;
+        bool canShowL1Content = _state == IslandState.L1 && !_isAutoHidden && _activeMessage == null && _activeHwAlert == null && !_isOsdVisible && statusOp < 0.25 && msgOp < 0.15;
+        bool showL1Music = canShowL1Content && _mediaState.IsPlaying;
         L1MusicStrip.Visibility = showL1Music ? Visibility.Visible : Visibility.Collapsed;
-        L1MusicStrip.Opacity = showL1Music ? (1.0 - Math.Max(statusOp, msgOp) * 3.5) : 0;
+        L1MusicStrip.Opacity = showL1Music ? SmoothStep01(1.0 - Math.Max(statusOp, msgOp) * 3.5) : 0;
         UpdateL1WaveRunningState(showL1Music);
 
-        bool showL1Live = _state == IslandState.L1 && HasL1LiveActivity() && _activeMessage == null && _activeHwAlert == null && !_isOsdVisible && statusOp < 0.25 && msgOp < 0.15;
+        bool showL1Live = canShowL1Content && !showL1Music && HasL1LiveActivity();
         L1LiveStrip.Visibility = showL1Live ? Visibility.Visible : Visibility.Collapsed;
-        L1LiveStrip.Opacity = showL1Live ? (1.0 - Math.Max(statusOp, msgOp) * 3.5) : 0;
+        L1LiveStrip.Opacity = showL1Live ? SmoothStep01(1.0 - Math.Max(statusOp, msgOp) * 3.5) : 0;
 
-        bool showL1Idle = _state == IslandState.L1 && !showL1Music && !showL1Live && _activeMessage == null && _activeHwAlert == null && !_isOsdVisible && statusOp < 0.25 && msgOp < 0.15;
+        bool showL1Idle = canShowL1Content && !showL1Music && !showL1Live;
         IdlePillContent.Visibility = showL1Idle ? Visibility.Visible : Visibility.Collapsed;
-        IdlePillContent.Opacity = showL1Idle ? Math.Clamp(1.0 - Math.Max(statusOp, msgOp) * 3.8, 0, 1) : 0;
+        IdlePillContent.Opacity = showL1Idle ? SmoothStep01(1.0 - Math.Max(statusOp, msgOp) * 3.8) : 0;
 
-        bool showL2Ai = _state == IslandState.L2 && !_isOsdVisible && statusOp > 0.25;
+        bool showL2Ai = !_isOsdVisible && statusOp > 0.14;
+        double l2ContentVis = SmoothStep01((statusOp - 0.16) / 0.84);
         L2AiBar.Visibility = showL2Ai ? Visibility.Visible : Visibility.Collapsed;
-        L2AiBar.Opacity = showL2Ai ? Math.Clamp((statusOp - 0.2) / 0.8, 0, 1) : 0;
+        L2AiBar.Opacity = showL2Ai ? l2ContentVis : 0;
+        L2AiBar.IsHitTestVisible = _state == IslandState.L2 && statusOp > 0.72;
 
-        bool showL2Media = _state == IslandState.L2 && _mediaState.IsPlaying && !_isOsdVisible;
-        L2MediaRow.Visibility = showL2Media && statusOp > 0.2 ? Visibility.Visible : Visibility.Collapsed;
-        L2MediaRow.Opacity = showL2Media ? Math.Clamp((statusOp - 0.15) / 0.85, 0, 1) : 0;
+        bool showL2Media = !_isOsdVisible && statusOp > 0.14 && (_state == IslandState.L2 ? _mediaState.IsPlaying : _hadL2MediaVisible);
+        L2MediaRow.Visibility = showL2Media ? Visibility.Visible : Visibility.Collapsed;
+        L2MediaRow.Opacity = showL2Media ? l2ContentVis : 0;
+        L2MediaRow.IsHitTestVisible = _state == IslandState.L2 && _mediaState.IsPlaying && statusOp > 0.72;
+
+        if (animateMotion)
+        {
+            double l2Scale = 0.97 + 0.03 * l2ContentVis;
+            double l2SlideY = (1.0 - l2ContentVis) * -4.0;
+            L2AiBarScale.ScaleX = L2AiBarScale.ScaleY = l2Scale;
+            L2AiBarSlide.Y = l2SlideY;
+            L2MediaRowScale.ScaleX = L2MediaRowScale.ScaleY = l2Scale;
+            L2MediaRowSlide.Y = l2SlideY;
+        }
+        else
+        {
+            L2AiBarScale.ScaleX = L2AiBarScale.ScaleY = 1.0;
+            L2AiBarSlide.Y = 0;
+            L2MediaRowScale.ScaleX = L2MediaRowScale.ScaleY = 1.0;
+            L2MediaRowSlide.Y = 0;
+        }
+    }
+
+    private TimeSpan GetBackdropRefreshInterval()
+    {
+        // Conservative cadence keeps idle & expanded CPU low; L1 collapsed never runs this timer.
+        if (!_config.Current.HideFromCapture)
+            return TimeSpan.FromMilliseconds(2200);
+
+        return _state switch
+        {
+            IslandState.L3 => TimeSpan.FromMilliseconds(480),
+            IslandState.L2 => TimeSpan.FromMilliseconds(560),
+            _ => TimeSpan.FromMilliseconds(1000)
+        };
     }
 
     private void OnSpringSettled()
     {
-        if (_state == IslandState.L1 && !_isPointerOver && _config.Current.ThemeMode != GlassThemeMode.PureBlack)
-            _backdropTimer.Interval = TimeSpan.FromMilliseconds(450);
+        // Shrink GlassClipHost down to exact settled bounds (164x30 at L1 idle = 39x smaller raster area!)
+        ResizeGlassClipHost(_spring.Width.Value, _spring.Height.Value);
+        double w = Math.Max(120, _spring.Width.Value);
+        double h = Math.Max(28, _spring.Height.Value);
+        double r = Math.Clamp(_spring.CornerRadius.Value, 12, Math.Min(h * 0.5, 28));
+        _glassClip.Rect = new Rect((_glassHostW - w) * 0.5, 0, w, h);
+        _glassClip.RadiusX = r;
+        _glassClip.RadiusY = r;
+        SyncAcrylicSurfaceForCurrentState(triggerRefresh: false);
     }
 
     private void ComputeAndAnimateState(bool snappy = false)
     {
         UpdateAutoHideVisibility();
         UpdateDynamicKeyline();
+        SyncAcrylicSurfaceForCurrentState(triggerRefresh: false);
 
         bool reduceMotion = !SystemParameters.ClientAreaAnimation;
         void ApplyTarget(double w, double h, double r, double statusOp, double panelOp, double msgOp, bool isSnappy)
         {
-            if (reduceMotion) _spring.SnapTo(w, h, r, statusOp, panelOp, msgOp);
-            else _spring.SetTargets(w, h, r, statusOp, panelOp, msgOp, isSnappy);
+            // Pre-size GlassClipHost ONCE to cover transition bounding box -> 0 layout thrash during spring!
+            ResizeGlassClipHost(Math.Max(_spring.Width.Value, w), Math.Max(_spring.Height.Value, h));
+            if (reduceMotion)
+            {
+                _spring.SnapTo(w, h, r, statusOp, panelOp, msgOp);
+                OnSpringSettled();
+            }
+            else
+            {
+                _spring.SetTargets(w, h, r, statusOp, panelOp, msgOp, isSnappy);
+            }
         }
 
         if (_state == IslandState.L3)
         {
             SwitchGlassFilterLayer(expandedMenu: true);
-            _backdropTimer.Interval = TimeSpan.FromMilliseconds(220);
+            _backdropTimer.Interval = GetBackdropRefreshInterval();
             RefreshBackdropNow();
             // Hide L2 status bar when L3 opens — single clean Apple navigation bar at top!
             ApplyTarget(L3Width, L3Height, 28, statusOp: 0, panelOp: 1, msgOp: 0, isSnappy: snappy);
@@ -1558,36 +1981,42 @@ public partial class MainWindow : Window
 
         if (_state == IslandState.DropZone)
         {
+            _activeCapsuleOwner = IslandState.DropZone;
             ApplyTarget(DropZoneWidth, DropZoneHeight, 26, statusOp: 0, panelOp: 0, msgOp: 1, isSnappy: true);
             return;
         }
 
         if (_state == IslandState.Approval)
         {
+            _activeCapsuleOwner = IslandState.Approval;
             ApplyTarget(ApprovalWidth, ApprovalHeight, 22, statusOp: 0, panelOp: 0, msgOp: 1, isSnappy: true);
             return;
         }
 
         if (_state == IslandState.Otp)
         {
+            _activeCapsuleOwner = IslandState.Otp;
             ApplyTarget(OtpWidth, OtpHeight, 22, statusOp: 0, panelOp: 0, msgOp: 1, isSnappy: true);
             return;
         }
 
         if (_state == IslandState.SmartClip)
         {
+            _activeCapsuleOwner = IslandState.SmartClip;
             ApplyTarget(SmartClipWidth, SmartClipHeight, SmartClipHeight * 0.5, statusOp: 0, panelOp: 0, msgOp: 1, isSnappy: true);
             return;
         }
 
         if (_state == IslandState.AiAgent)
         {
+            _activeCapsuleOwner = IslandState.AiAgent;
             ApplyTarget(AiAgentWidth, AiAgentHeight, AiAgentHeight * 0.5, statusOp: 0, panelOp: 0, msgOp: 1, isSnappy: true);
             return;
         }
 
         if (_state == IslandState.Notification && _activeMessage != null)
         {
+            _activeCapsuleOwner = IslandState.Notification;
             // Light-open dedicated notification capsule (NO status bar!)
             ApplyTarget(NotificationWidth, NotificationHeight, NotificationHeight * 0.5, statusOp: 0, panelOp: 0, msgOp: 1, isSnappy: snappy);
             return;
@@ -1595,6 +2024,7 @@ public partial class MainWindow : Window
 
         if (_state == IslandState.HardwareAlert && _activeHwAlert != null)
         {
+            _activeCapsuleOwner = IslandState.HardwareAlert;
             ApplyTarget(HardwareAlertWidth, HardwareAlertHeight, HardwareAlertHeight * 0.5, statusOp: 0, panelOp: 0, msgOp: 1, isSnappy: true);
             return;
         }
@@ -1608,7 +2038,8 @@ public partial class MainWindow : Window
 
         if (_state == IslandState.L2)
         {
-            _backdropTimer.Interval = TimeSpan.FromMilliseconds(250);
+            _hadL2MediaVisible = _mediaState.IsPlaying;
+            _backdropTimer.Interval = GetBackdropRefreshInterval();
             RefreshBackdropNow();
             double targetH = _mediaState.IsPlaying ? L2MediaHeight : L2CompactHeight;
             double radius = targetH <= 56 ? targetH * 0.5 : 24;
@@ -1728,17 +2159,20 @@ public partial class MainWindow : Window
         Dispatcher.BeginInvoke(() => ShowHardwareMicroAlert(alert));
     }
 
-    private void ShowHardwareMicroAlert(HardwareAlertEvent alert, double? customDurationSec = null)
+    private void ShowHardwareMicroAlert(HardwareAlertEvent alert, double? customDurationSec = null, Action? onClick = null)
     {
         if (_state == IslandState.L3)
         {
             ShowPanelInlineToast($"{alert.Title} · {alert.Subtitle}");
             return;
         }
-        // Do not override an active WeChat/QQ notification capsule
+        // Do not override an active Computer Use session, Approval, or WeChat/QQ notification capsule
+        if (IsActiveComputerUseCapsule || _state == IslandState.Approval) return;
         if (_state == IslandState.Notification && _activeMessage != null) return;
 
         _activeHwAlert = alert;
+        _hwAlertClickAction = onClick;
+        HardwareAlertHost.Cursor = onClick != null ? Cursors.Hand : Cursors.Arrow;
         HwAlertGlyph.Text = alert.Glyph;
         HwAlertTitle.Text = alert.Title;
         HwAlertSubtitle.Text = alert.Subtitle;
@@ -1820,8 +2254,13 @@ public partial class MainWindow : Window
                 {
                     if (active)
                     {
-                        AiAgentTitleText.Text = title;
-                        AiAgentStepText.Text = status;
+                        _aiAgentDoneTimer.Stop();
+                        _aiAgentIsDoneBanner = false;
+                        ApplyAiAgentCapsuleTheme(completed: false);
+                        AiAgentTitleText.Text = OpenSkyDesktopAgent.FormatConciseStatus(title, 12);
+                        AiAgentStepBadge.Text = "实时状态";
+                        AiAgentStepText.Text = OpenSkyDesktopAgent.FormatConciseStatus(status, 24);
+                        AiAgentStopBtn.Visibility = Visibility.Collapsed;
                         _state = IslandState.AiAgent;
                         UpdateAutoHideVisibility();
                         ComputeAndAnimateState(snappy: true);
@@ -1934,11 +2373,14 @@ public partial class MainWindow : Window
     {
         _hwAlertDismissTimer.Stop();
         _activeHwAlert = null;
+        _hwAlertClickAction = null;
+        HardwareAlertHost.Cursor = Cursors.Arrow;
         if (_state == IslandState.HardwareAlert)
         {
-            _state = _isPointerOver ? IslandState.L2 : IslandState.L1;
+            _state = IslandState.L1;
             ComputeAndAnimateState();
         }
+        UpdateAutoHideVisibility();
     }
 
     private void OnIslandMouseEnter()
@@ -1962,7 +2404,7 @@ public partial class MainWindow : Window
             _smartClipDismissTimer.Stop();
             return;
         }
-        if (_state == IslandState.Approval)
+        if (_state is IslandState.Approval or IslandState.AiAgent)
         {
             return;
         }
@@ -2027,13 +2469,15 @@ public partial class MainWindow : Window
         ComputeAndAnimateState();
     }
 
-    private async void OnSystemTick()
+    private async Task OnSystemTickAsync()
     {
         if (_systemTickBusy) return;
         _systemTickBusy = true;
         try
         {
-            bool checkFull = _config.Current.FullScreenHide;
+            // Never hide the Island via FullScreenHide while actively executing Computer Use or waiting for Approval!
+            bool protectVisible = IsActiveComputerUseCapsule || _aiIsStreaming || _state == IslandState.Approval;
+            bool checkFull = _config.Current.FullScreenHide && !protectVisible;
             IntPtr hwnd = _hwnd;
 
             bool shouldHide = await Task.Run(() => checkFull && _sysMonitor.IsForegroundFullScreen(hwnd));
@@ -2045,17 +2489,14 @@ public partial class MainWindow : Window
                 _backdropTimer.Stop();
                 StopAudioVisualizer();
                 StopL1WaveAnimation();
+                UpdateDawnBeaconState(false);
             }
             else if (!shouldHide && _isFullScreenHidden)
             {
                 _isFullScreenHidden = false;
                 Visibility = Visibility.Visible;
                 UpdateL1WaveRunningState(_state == IslandState.L1 && _mediaState.IsPlaying && _activeMessage == null && !_isOsdVisible);
-                if (_config.Current.ThemeMode != GlassThemeMode.PureBlack)
-                {
-                    _backdropTimer.Start();
-                    RefreshBackdropNow();
-                }
+                SyncAcrylicSurfaceForCurrentState(triggerRefresh: true);
             }
         }
         catch { }
@@ -2077,6 +2518,7 @@ public partial class MainWindow : Window
             ShowPanelInlineToast(text);
             return;
         }
+        if (IsActiveComputerUseCapsule) return;
 
         _isOsdVisible = true;
         if (progressPercent.HasValue)
@@ -2147,6 +2589,7 @@ public partial class MainWindow : Window
                 }
                 return;
             }
+            if (IsActiveComputerUseCapsule || _state == IslandState.Approval) return;
 
             // Smart burst merging: increment count if same source & sender while notification capsule is already open
             bool sameSenderBurst = _state == IslandState.Notification &&
@@ -2157,8 +2600,10 @@ public partial class MainWindow : Window
             _activeMessageBurstCount = sameSenderBurst ? _activeMessageBurstCount + 1 : 1;
             _activeMessage = msg;
 
-            // Strict privacy mode for WeChat & QQ: show ONLY sender + count/type, never chat body!
-            string line1 = string.IsNullOrWhiteSpace(msg.Sender) ? msg.AppName : msg.Sender;
+            // Strict privacy mode for WeChat & QQ, plus optional masking for generic system notifications
+            string line1 = msg.Source == IslandMessageSource.System && _config.Current.MaskGenericSystemNotifications
+                ? (string.IsNullOrWhiteSpace(msg.AppName) ? "系统通知" : msg.AppName)
+                : (string.IsNullOrWhiteSpace(msg.Sender) ? msg.AppName : msg.Sender);
             string line2 = msg.Source switch
             {
                 IslandMessageSource.WeChat => string.Equals(line1, "微信", StringComparison.Ordinal)
@@ -2167,7 +2612,9 @@ public partial class MainWindow : Window
                 IslandMessageSource.QQ => string.Equals(line1, "QQ", StringComparison.Ordinal)
                     ? (_activeMessageBurstCount > 1 ? $"收到 {_activeMessageBurstCount} 条新的 QQ 消息" : "收到一条新的 QQ 消息")
                     : (_activeMessageBurstCount > 1 ? $"发来 {_activeMessageBurstCount} 条 QQ 消息" : "发来一条 QQ 消息"),
-                _ => string.IsNullOrWhiteSpace(msg.Preview) ? $"{msg.AppName} 新通知" : msg.Preview
+                _ => _config.Current.MaskGenericSystemNotifications
+                    ? "收到新通知 · 点击查看详情"
+                    : (string.IsNullOrWhiteSpace(msg.Preview) ? $"{msg.AppName} 新通知" : msg.Preview)
             };
 
             MessageSenderText.Text = line1;
@@ -2283,6 +2730,7 @@ public partial class MainWindow : Window
     {
         Dispatcher.BeginInvoke(() =>
         {
+            bool prevHasTrack = _mediaState.HasTrack;
             bool playChanged = _mediaState.IsPlaying != snapshot.IsPlaying;
             bool trackChanged = _mediaState.Title != snapshot.Title || _mediaState.Artist != snapshot.Artist || !ReferenceEquals(_mediaState.AlbumArt, snapshot.AlbumArt);
             _mediaState = snapshot;
@@ -2333,7 +2781,12 @@ public partial class MainWindow : Window
             UpdateL1WaveRunningState(_state == IslandState.L1 && snapshot.IsPlaying && _activeMessage == null && !_isOsdVisible);
 
             if (trackChanged && _state == IslandState.L3 && _currentPanelKey == "音乐")
-                LoadMusicPanel();
+            {
+                if (prevHasTrack == snapshot.HasTrack && snapshot.HasTrack && _musicTitleText != null)
+                    UpdateMusicPanelInPlace();
+                else
+                    LoadMusicPanel();
+            }
         });
     }
 
@@ -2344,7 +2797,10 @@ public partial class MainWindow : Window
             _currentLyricIndex = -1;
             UpdateCompactLyricDisplay();
             if (_state == IslandState.L3 && _currentPanelKey == "音乐")
-                LoadMusicPanel();
+            {
+                if (_lyricStack != null) RebuildMusicLyricsOnly();
+                else LoadMusicPanel();
+            }
         });
     }
 
@@ -2420,12 +2876,13 @@ public partial class MainWindow : Window
 
     private void UpdateL1WaveRunningState(bool shouldRun)
     {
-        if (shouldRun && !_isFullScreenHidden)
+        if (shouldRun && !_isFullScreenHidden && !_isAutoHidden)
         {
             if (!_l1WaveRunning)
             {
                 _l1WaveRunning = true;
-                CompositionTarget.Rendering += OnL1WaveFrame;
+                _l1WaveTimer ??= CreateL1WaveTimer();
+                _l1WaveTimer.Start();
             }
         }
         else
@@ -2434,17 +2891,24 @@ public partial class MainWindow : Window
         }
     }
 
+    private DispatcherTimer CreateL1WaveTimer()
+    {
+        var t = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(55) };
+        t.Tick += OnL1WaveFrame;
+        return t;
+    }
+
     private void StopL1WaveAnimation()
     {
         if (!_l1WaveRunning) return;
         _l1WaveRunning = false;
-        CompositionTarget.Rendering -= OnL1WaveFrame;
+        _l1WaveTimer?.Stop();
     }
 
-    // 60fps silky center-symmetric GPU ScaleTransform waveform (zero Measure/Arrange)
+    // ~18fps DispatcherTimer waveform (avoids forcing WPF 144Hz/240Hz CompositionTarget.Rendering redraw storms)
     private void OnL1WaveFrame(object? sender, EventArgs e)
     {
-        if (!_mediaState.IsPlaying || _state != IslandState.L1 || L1MusicStrip.Visibility != Visibility.Visible)
+        if (!_mediaState.IsPlaying || _state != IslandState.L1 || _isAutoHidden || _isFullScreenHidden || L1MusicStrip.Visibility != Visibility.Visible)
         {
             StopL1WaveAnimation();
             return;
@@ -2530,7 +2994,9 @@ public partial class MainWindow : Window
         {
             _musicProgressBar.Value = Math.Clamp(pos.TotalSeconds / _mediaState.Duration.TotalSeconds * 100.0, 0, 100);
             if (_musicTimeText != null)
-                _musicTimeText.Text = $"{pos:mm\\:ss} / {_mediaState.Duration:mm\\:ss}";
+                _musicTimeText.Text = $"{pos:mm\\:ss}";
+            if (_musicTotalTimeText != null)
+                _musicTotalTimeText.Text = $"{_mediaState.Duration:mm\\:ss}";
         }
 
         if (!_mediaState.HasTimeline) return;
@@ -2541,39 +3007,48 @@ public partial class MainWindow : Window
         int idx = LyricsService.FindActiveLyricIndex(lyrics, pos);
         if (idx == _currentLyricIndex || idx < 0) return;
 
+        int prevIdx = _currentLyricIndex;
         _currentLyricIndex = idx;
         UpdateCompactLyricDisplay();
 
         if (_state == IslandState.L3 && _currentPanelKey == "音乐" && _lyricStack != null)
         {
             var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-            for (int i = 0; i < _lyricStack.Children.Count; i++)
+            void StyleLyricLine(int lineIdx, bool active)
             {
-                if (_lyricStack.Children[i] is TextBlock tb)
+                if (lineIdx < 0 || lineIdx >= _lyricStack.Children.Count) return;
+                if (_lyricStack.Children[lineIdx] is not TextBlock tb) return;
+                tb.Foreground = active ? BrushTextPrimary : BrushTextSecondary;
+                tb.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+                if (SystemParameters.ClientAreaAnimation)
                 {
-                    bool active = i == idx;
-                    tb.Foreground = active ? BrushTextPrimary : BrushTextSecondary;
-                    tb.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
-                    tb.BeginAnimation(OpacityProperty, new DoubleAnimation(active ? 1.0 : 0.42, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease });
-
+                    tb.BeginAnimation(OpacityProperty, new DoubleAnimation(active ? 1.0 : 0.40, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });
                     if (tb.RenderTransform is ScaleTransform sc)
                     {
-                        double targetScale = active ? 1.08 : 0.96;
-                        sc.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(targetScale, TimeSpan.FromMilliseconds(260)) { EasingFunction = ease });
-                        sc.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(targetScale, TimeSpan.FromMilliseconds(260)) { EasingFunction = ease });
-                    }
-
-                    if (active && _lyricScroll != null)
-                    {
-                        try
-                        {
-                            double y = tb.TranslatePoint(new Point(0, 0), _lyricStack).Y;
-                            SmoothScrollLyricsTo(Math.Max(0, y - 42));
-                        }
-                        catch { }
+                        double targetScale = active ? 1.07 : 0.96;
+                        sc.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(targetScale, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease });
+                        sc.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(targetScale, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease });
                     }
                 }
+                else
+                {
+                    tb.Opacity = active ? 1.0 : 0.40;
+                    if (tb.RenderTransform is ScaleTransform sc) sc.ScaleX = sc.ScaleY = active ? 1.07 : 0.96;
+                }
+
+                if (active && _lyricScroll != null)
+                {
+                    try
+                    {
+                        double y = tb.TranslatePoint(new Point(0, 0), _lyricStack).Y;
+                        SmoothScrollLyricsTo(Math.Max(0, y - 42));
+                    }
+                    catch { }
+                }
             }
+
+            if (prevIdx >= 0) StyleLyricLine(prevIdx, active: false);
+            StyleLyricLine(idx, active: true);
         }
     }
 
@@ -2660,8 +3135,8 @@ public partial class MainWindow : Window
         }
     }
 
-    // ==================== Interactive Approval, Mail OTP, Smart Clipboard & Download Live Activity ====================
-    private async Task<(string Decision, string Reason)> HandleIncomingApprovalRequestAsync(System.Text.Json.JsonElement args, System.Threading.CancellationToken ct)
+    // ==================== Interactive Approval Queue, Mail OTP, Smart Clipboard & Download Live Activity ====================
+    private Task<(string Decision, string Reason)> HandleIncomingApprovalRequestAsync(System.Text.Json.JsonElement args, System.Threading.CancellationToken ct)
     {
         string title = args.TryGetProperty("title", out var t) ? (t.GetString() ?? "Antigravity 请求权限") : "Antigravity 请求权限";
         string detail = args.TryGetProperty("detail", out var d) ? (d.GetString() ?? "") : "";
@@ -2669,54 +3144,101 @@ public partial class MainWindow : Window
         int timeoutSec = args.TryGetProperty("timeout_sec", out var ts) && ts.TryGetInt32(out int v) ? Math.Clamp(v, 10, 60) : 45;
 
         _messages.MarkMcpActivity(source, timeoutSec + 10);
+        return _approvalQueue.EnqueueAsync(title, detail, source, timeoutSec, ct);
+    }
 
-        var tcs = new TaskCompletionSource<(string Decision, string Reason)>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await Dispatcher.InvokeAsync(() =>
+    /// <summary>
+    /// Pure decision rule for MCP external permission approval completion:
+    /// when no further approval item is queued, the Island MUST retract directly to L1 / Auto-Hide
+    /// and NEVER detour through L2 even while the cursor is still over the Allow/Deny button
+    /// (including when AutoHide is enabled but live music/activity keeps L1 visible).
+    /// </summary>
+    public static (bool StayInApproval, bool RetractDirectlyToL1, bool SuppressHover, bool SuppressEdgeWake) ComputeApprovalCompletionTransition(
+        bool hasNextPendingApproval,
+        bool isPointerOver,
+        bool willAutoHide = false)
+    {
+        if (hasNextPendingApproval)
+            return (StayInApproval: true, RetractDirectlyToL1: false, SuppressHover: false, SuppressEdgeWake: false);
+        if (willAutoHide)
+            return (StayInApproval: false, RetractDirectlyToL1: true, SuppressHover: false, SuppressEdgeWake: true);
+        return (StayInApproval: false, RetractDirectlyToL1: true, SuppressHover: isPointerOver, SuppressEdgeWake: false);
+    }
+
+    private void OnExternalApprovalQueueChanged(ExternalApprovalItem? active, int waitingCount)
+    {
+        Dispatcher.BeginInvoke(() =>
         {
-            _externalApprovalTcs?.TrySetResult(("fallback", "superseded"));
-            _externalApprovalTcs = tcs;
-            _externalApprovalSource = source;
-            ApprovalTitleText.Text = title;
-            ApprovalDetailText.Text = string.IsNullOrWhiteSpace(detail) ? "点击允许继续执行，或拒绝中止" : detail;
-            ApprovalTextZone.ToolTip = $"{title}\n{detail}\n（点击切回 {source}）";
-
-            _leaveL2Timer.Stop();
-            _hwAlertDismissTimer.Stop();
-            _smartClipDismissTimer.Stop();
-            _state = IslandState.Approval;
-            ComputeAndAnimateState(snappy: true);
-        });
-
-        using var timeoutCts = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
-        using var reg = timeoutCts.Token.Register(() => tcs.TrySetResult(("fallback", "timeout")));
-
-        var result = await tcs.Task;
-        await Dispatcher.InvokeAsync(() =>
-        {
-            if (_externalApprovalTcs == tcs)
+            bool willAutoHide = active == null && ShouldAutoHideInL1(ignorePointerOver: true);
+            var transition = ComputeApprovalCompletionTransition(active != null, _isPointerOver, willAutoHide);
+            if (transition.StayInApproval && active != null)
             {
-                _externalApprovalTcs = null;
-                if (_state == IslandState.Approval)
+                // Clean up any active L3 panel resources cleanly before morphing into Approval capsule
+                if (_state == IslandState.L3)
                 {
-                    _state = _isPointerOver ? IslandState.L2 : IslandState.L1;
-                    ComputeAndAnimateState();
+                    try { _panelLoadCts?.Cancel(); } catch { }
+                    _panelGeneration++;
+                    StopAudioVisualizer();
+                    StopAiThinkingDotsAnimation();
+                    DismissAiPopoverIfOpen();
+                    PanelInlineToast.Visibility = Visibility.Collapsed;
+                    _isPanelPinned = false;
+                    UpdatePanelPinVisual();
+                    _currentPanelKey = "";
                 }
+                _approvalResolvedByUser = false;
+                _externalApprovalSource = active.Source;
+                ApprovalTitleText.Text = waitingCount > 0 ? $"{active.Title} (+{waitingCount})" : active.Title;
+                ApprovalDetailText.Text = string.IsNullOrWhiteSpace(active.Detail) ? "点击允许继续执行，或拒绝中止" : active.Detail;
+                ApprovalTextZone.ToolTip = $"{active.Title}\n{active.Detail}\n（来源：{active.Source} · 待审队列：{waitingCount + 1} 项）";
+
+                _enterL2Timer.Stop();
+                _leaveL2Timer.Stop();
+                _hwAlertDismissTimer.Stop();
+                _smartClipDismissTimer.Stop();
+                _state = IslandState.Approval;
+                ComputeAndAnimateState(snappy: true);
             }
+            else if (_state == IslandState.Approval && transition.RetractDirectlyToL1)
+            {
+                // Retract directly to L1 / Auto-Hide — NEVER detour through L2 ("主界面")!
+                _enterL2Timer.Stop();
+                _leaveL2Timer.Stop();
+                _suppressHoverUntilLeave = transition.SuppressHover;
+                if (transition.SuppressEdgeWake)
+                {
+                    _isPointerOver = false;
+                    _suppressEdgeWakeUntilMs = Environment.TickCount64 + 500;
+                }
+                else if (_approvalResolvedByUser)
+                {
+                    // When staying visible as L1 (AutoHide off or music/live activity active),
+                    // keep hover suppressed until pointer leaves to guarantee zero bounce to L2.
+                    _suppressHoverUntilLeave = true;
+                }
+                _approvalResolvedByUser = false;
+
+                _state = IslandState.L1;
+                ComputeAndAnimateState(snappy: true);
+            }
+            UpdateAutoHideVisibility();
         });
-        return result;
     }
 
     private void ResolveExternalApproval(string decision, string reason)
     {
-        var tcs = _externalApprovalTcs;
-        _externalApprovalTcs = null;
-        tcs?.TrySetResult((decision, reason));
-        if (_state == IslandState.Approval)
-        {
-            _state = _isPointerOver ? IslandState.L2 : IslandState.L1;
-            ComputeAndAnimateState();
-        }
+        _approvalResolvedByUser = true;
+        _approvalQueue.ResolveCurrent(decision, reason);
+    }
+
+    private void OnMailWatermarkUpdated(string accountId, uint lastSeenUid, uint uidValidity)
+    {
+        var acc = _config.Current.MailAccounts.FirstOrDefault(a => a.Id == accountId);
+        if (acc == null) return;
+        if (acc.LastSeenUid == lastSeenUid && acc.UidValidity == uidValidity) return;
+        acc.LastSeenUid = lastSeenUid;
+        acc.UidValidity = uidValidity;
+        _config.Save();
     }
 
     private void OnMailOtpArrived(MailMessageItem mail)
@@ -2728,15 +3250,24 @@ public partial class MainWindow : Window
             string code = mail.OtpCode;
             string formatted = code.Length == 6 && code.All(char.IsDigit) ? $"{code[..3]} {code[3..]}" : code;
 
-            OtpSourceText.Text = $"{mail.SenderName} · 验证码";
-            OtpCodeText.Text = formatted;
-            OtpCopyBtnText.Text = _config.Current.MailAutoCopyOtp ? "已复制" : "复制";
-
             if (_config.Current.MailAutoCopyOtp)
                 CopyOtpToClipboardWithAutoClear(code);
 
-            if (_state != IslandState.Approval)
+            // Never abruptly kill an active L3 panel or Approval capsule!
+            if (_state == IslandState.L3)
             {
+                ShowPanelInlineToast($"{mail.SenderName} 验证码：{formatted}{(_config.Current.MailAutoCopyOtp ? "（已复制）" : "")}");
+                if (_currentPanelKey == "消息")
+                    _ = LoadMessagesPanelAsync();
+                return;
+            }
+
+            if (_state != IslandState.Approval && !IsActiveComputerUseCapsule)
+            {
+                OtpSourceText.Text = $"{mail.SenderName} · 验证码";
+                OtpCodeText.Text = formatted;
+                OtpCopyBtnText.Text = _config.Current.MailAutoCopyOtp ? "已复制" : "复制";
+
                 _leaveL2Timer.Stop();
                 _state = IslandState.Otp;
                 ComputeAndAnimateState(snappy: true);
@@ -2744,9 +3275,6 @@ public partial class MainWindow : Window
                 _otpDismissTimer.Stop();
                 _otpDismissTimer.Start();
             }
-
-            if (_state == IslandState.L3 && _currentPanelKey == "消息")
-                OpenPanel("消息");
         });
     }
 
@@ -2787,22 +3315,87 @@ public partial class MainWindow : Window
     {
         try
         {
+            // Snapshot previous clipboard text so auto-clear restores user's workflow instead of wiping it
+            if (Clipboard.ContainsText())
+            {
+                string existing = Clipboard.GetText();
+                if (!string.Equals(existing.Trim(), code, StringComparison.Ordinal))
+                    _savedClipboardBeforeOtp = existing;
+            }
+            else
+            {
+                _savedClipboardBeforeOtp = null;
+            }
+
             _ignoreNextClipboardText = code;
             _lastAutoCopiedOtp = code;
+            _otpClipClearRetries = 0;
             Clipboard.SetText(code);
+            _otpClipClearTimer.Interval = TimeSpan.FromSeconds(45);
             _otpClipClearTimer.Stop();
             _otpClipClearTimer.Start();
         }
         catch { }
     }
 
-    private void DismissOtpCapsule()
+    private void TryClearAutoCopiedOtp()
+    {
+        _otpClipClearTimer.Stop();
+        if (string.IsNullOrEmpty(_lastAutoCopiedOtp)) return;
+        try
+        {
+            if (Clipboard.ContainsText() &&
+                string.Equals(Clipboard.GetText().Trim(), _lastAutoCopiedOtp, StringComparison.Ordinal))
+            {
+                if (!string.IsNullOrEmpty(_savedClipboardBeforeOtp))
+                {
+                    _ignoreNextClipboardText = _savedClipboardBeforeOtp.Trim();
+                    Clipboard.SetText(_savedClipboardBeforeOtp);
+                }
+                else
+                {
+                    _ignoreNextClipboardText = "";
+                    Clipboard.Clear();
+                }
+            }
+            _lastAutoCopiedOtp = "";
+            _savedClipboardBeforeOtp = null;
+            _otpClipClearRetries = 0;
+        }
+        catch
+        {
+            if (++_otpClipClearRetries <= 3)
+            {
+                _otpClipClearTimer.Interval = TimeSpan.FromMilliseconds(350);
+                _otpClipClearTimer.Start();
+            }
+            else
+            {
+                _lastAutoCopiedOtp = "";
+                _savedClipboardBeforeOtp = null;
+                _otpClipClearRetries = 0;
+            }
+        }
+    }
+
+    private void DismissOtpCapsule(bool forceToL1 = false)
     {
         _otpDismissTimer.Stop();
         _activeOtpMail = null;
         if (_state == IslandState.Otp)
         {
-            _state = _isPointerOver ? IslandState.L2 : IslandState.L1;
+            if (forceToL1)
+            {
+                _enterL2Timer.Stop();
+                _leaveL2Timer.Stop();
+                _suppressHoverUntilLeave = _isPointerOver && !_config.Current.AutoHideEnabled;
+                if (_config.Current.AutoHideEnabled) _isPointerOver = false;
+                _state = IslandState.L1;
+            }
+            else
+            {
+                _state = _isPointerOver ? IslandState.L2 : IslandState.L1;
+            }
             ComputeAndAnimateState();
         }
         UpdateAutoHideVisibility();
@@ -2878,14 +3471,26 @@ public partial class MainWindow : Window
         }
     }
 
-    private void DismissSmartClipCapsule()
+    private void DismissSmartClipCapsule(bool forceToL1 = false)
     {
         _smartClipDismissTimer.Stop();
         _activeSmartClip = null;
         if (_state == IslandState.SmartClip)
         {
-            _state = _isPointerOver ? IslandState.L2 : IslandState.L1;
+            if (forceToL1)
+            {
+                _enterL2Timer.Stop();
+                _leaveL2Timer.Stop();
+                _suppressHoverUntilLeave = _isPointerOver && !_config.Current.AutoHideEnabled;
+                if (_config.Current.AutoHideEnabled) _isPointerOver = false;
+                _state = IslandState.L1;
+            }
+            else
+            {
+                _state = _isPointerOver ? IslandState.L2 : IslandState.L1;
+            }
             ComputeAndAnimateState();
+            UpdateAutoHideVisibility();
         }
     }
 
@@ -2963,55 +3568,36 @@ public partial class MainWindow : Window
 
     private void InitTrayIcon()
     {
-        Drawing.Icon? icon = null;
-        try
-        {
-            string exePath = Environment.ProcessPath ?? "";
-            if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
-                icon = Drawing.Icon.ExtractAssociatedIcon(exePath);
-        }
-        catch { }
+        if (_hwnd == IntPtr.Zero || _trayIcon != null) return;
+        _trayIcon = new NativeTrayIcon(_hwnd, "Windows Island");
+        _trayIcon.AddMenuItem("打开控制中心", () => Dispatcher.BeginInvoke(() => { _sessionSnoozed = false; OpenPanel("控制"); Activate(); }));
+        _trayIcon.AddMenuItem("外观与设置", () => Dispatcher.BeginInvoke(() => { _sessionSnoozed = false; OpenPanel("设置"); Activate(); }));
+        _trayIcon.AddSeparator();
+        _trayIcon.AddMenuItem("本次隐藏灵动岛（暂不打扰）", () => Dispatcher.BeginInvoke(SnoozeIslandOnce));
+        _trayIcon.AddMenuItem("恢复显示灵动岛", () => Dispatcher.BeginInvoke(() => { _sessionSnoozed = false; UpdateAutoHideVisibility(); SummonIsland(focusAiInput: false); Activate(); }));
+        _trayIcon.AddSeparator();
+        _trayIcon.AddMenuItem("退出 Windows Island", () => Dispatcher.BeginInvoke(() => Application.Current.Shutdown()));
 
-        _notifyIcon = new WinForms.NotifyIcon
+        _trayIcon.LeftClick += () => Dispatcher.BeginInvoke(() =>
         {
-            Icon = icon ?? Drawing.SystemIcons.Application,
-            Text = "Windows Island",
-            Visible = true
-        };
-
-        var menu = new WinForms.ContextMenuStrip();
-        menu.Items.Add("打开控制中心", null, (_, _) => Dispatcher.BeginInvoke(() => { _sessionSnoozed = false; OpenPanel("控制"); Activate(); }));
-        menu.Items.Add("外观与设置", null, (_, _) => Dispatcher.BeginInvoke(() => { _sessionSnoozed = false; OpenPanel("设置"); Activate(); }));
-        menu.Items.Add(new WinForms.ToolStripSeparator());
-        menu.Items.Add("本次隐藏灵动岛（暂不打扰）", null, (_, _) => Dispatcher.BeginInvoke(SnoozeIslandOnce));
-        menu.Items.Add("恢复显示灵动岛", null, (_, _) => Dispatcher.BeginInvoke(() => { _sessionSnoozed = false; UpdateAutoHideVisibility(); SummonIsland(focusAiInput: false); Activate(); }));
-        menu.Items.Add(new WinForms.ToolStripSeparator());
-        menu.Items.Add("退出 Windows Island", null, (_, _) => Dispatcher.BeginInvoke(() => Application.Current.Shutdown()));
-        _notifyIcon.ContextMenuStrip = menu;
-        _notifyIcon.MouseClick += (_, e) =>
-        {
-            if (e.Button != WinForms.MouseButtons.Left) return;
-            Dispatcher.BeginInvoke(() =>
+            if (_isAutoHidden || _sessionSnoozed || Visibility != Visibility.Visible)
             {
-                if (_isAutoHidden || _sessionSnoozed || Visibility != Visibility.Visible)
-                {
-                    _sessionSnoozed = false;
-                    if (_isFullScreenHidden) _isFullScreenHidden = false;
-                    Visibility = Visibility.Visible;
-                    SummonIsland(focusAiInput: false);
-                    Activate();
-                }
-                else if (_state == IslandState.L3 || _state == IslandState.L2)
-                {
-                    SnoozeIslandOnce();
-                }
-                else
-                {
-                    SummonIsland(focusAiInput: false);
-                    Activate();
-                }
-            });
-        };
-        _notifyIcon.DoubleClick += (_, _) => Dispatcher.BeginInvoke(() => { _sessionSnoozed = false; OpenPanel("控制"); Activate(); });
+                _sessionSnoozed = false;
+                if (_isFullScreenHidden) _isFullScreenHidden = false;
+                Visibility = Visibility.Visible;
+                SummonIsland(focusAiInput: false);
+                Activate();
+            }
+            else if (_state == IslandState.L3 || _state == IslandState.L2)
+            {
+                SnoozeIslandOnce();
+            }
+            else
+            {
+                SummonIsland(focusAiInput: false);
+                Activate();
+            }
+        });
+        _trayIcon.DoubleClick += () => Dispatcher.BeginInvoke(() => { _sessionSnoozed = false; OpenPanel("控制"); Activate(); });
     }
 }

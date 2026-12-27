@@ -49,10 +49,10 @@
             </Setter>
         </Style>
 
-        <!-- Apple Dark Mode TextBox (concentric radius, accessible focus ring) -->
+        <!-- Apple Dark Mode TextBox (concentric radius, whisper idle border, clear focus ring) -->
         <Style TargetType="TextBox">
             <Setter Property="Padding" Value="10,5"/>
-            <Setter Property="Background" Value="#1E787880"/>
+            <Setter Property="Background" Value="#12FFFFFF"/>
             <Setter Property="Foreground" Value="#FFF5F5F7"/>
             <Setter Property="CaretBrush" Value="#FF0A84FF"/>
             <Setter Property="SelectionBrush" Value="#660A84FF"/>
@@ -63,7 +63,7 @@
                     <ControlTemplate TargetType="TextBox">
                         <Border x:Name="InputSurface"
                                 Background="{TemplateBinding Background}"
-                                BorderBrush="#26FFFFFF"
+                                BorderBrush="#18FFFFFF"
                                 BorderThickness="1"
                                 CornerRadius="10"
                                 SnapsToDevicePixels="True">
@@ -75,11 +75,11 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="InputSurface" Property="BorderBrush" Value="#3CFFFFFF"/>
+                                <Setter TargetName="InputSurface" Property="BorderBrush" Value="#2CFFFFFF"/>
                             </Trigger>
                             <Trigger Property="IsKeyboardFocused" Value="True">
-                                <Setter TargetName="InputSurface" Property="BorderBrush" Value="#CC0A84FF"/>
-                                <Setter TargetName="InputSurface" Property="Background" Value="#2A787880"/>
+                                <Setter TargetName="InputSurface" Property="BorderBrush" Value="#B80A84FF"/>
+                                <Setter TargetName="InputSurface" Property="Background" Value="#1AFFFFFF"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -87,11 +87,11 @@
             </Setter>
         </Style>
 
-        <!-- Apple HIG Push Button (calm hover tint, crisp tactile press, visible keyboard focus ring) -->
+        <!-- Apple HIG Push Button (calm translucent fill, whisper border, crisp tactile press) -->
         <Style TargetType="Button">
             <Setter Property="Foreground" Value="#FFF5F5F7"/>
-            <Setter Property="Background" Value="#33787880"/>
-            <Setter Property="BorderBrush" Value="#20FFFFFF"/>
+            <Setter Property="Background" Value="#14FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#12FFFFFF"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="MinHeight" Value="28"/>
             <Setter Property="Cursor" Value="Hand"/>
@@ -122,37 +122,202 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="ButtonSurface" Property="BorderBrush" Value="#38FFFFFF"/>
-                                <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.94"/>
+                                <Setter TargetName="ButtonSurface" Property="BorderBrush" Value="#28FFFFFF"/>
+                                <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.95"/>
                             </Trigger>
                             <Trigger Property="IsKeyboardFocused" Value="True">
                                 <Setter TargetName="FocusRing" Property="BorderBrush" Value="#B30A84FF"/>
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.82"/>
+                                <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.78"/>
+                                <Setter TargetName="ButtonSurface" Property="BorderBrush" Value="#38FFFFFF"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.38"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Borderless Multiline Composer TextBox (for AI two-tier floating dock) -->
+        <Style x:Key="BorderlessComposerTextBoxStyle" TargetType="TextBox">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="#FFF5F5F7"/>
+            <Setter Property="CaretBrush" Value="#FF0A84FF"/>
+            <Setter Property="SelectionBrush" Value="#660A84FF"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <ScrollViewer x:Name="PART_ContentHost"
+                                      Focusable="False"
+                                      HorizontalScrollBarVisibility="Disabled"
+                                      VerticalScrollBarVisibility="{TemplateBinding VerticalScrollBarVisibility}"
+                                      VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Apple Circular Primary Action Button (preserves solid Chalk/Danger fill on hover + tactile press) -->
+        <Style x:Key="CircularPrimaryButtonStyle" TargetType="Button">
+            <Setter Property="Width" Value="28"/>
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="CircleBg"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="Transparent"
+                                BorderThickness="1.5"
+                                CornerRadius="14"
+                                RenderTransformOrigin="0.5,0.5">
+                            <Border.RenderTransform>
+                                <ScaleTransform x:Name="CircleScale" ScaleX="1" ScaleY="1"/>
+                            </Border.RenderTransform>
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="CircleBg" Property="Opacity" Value="0.88"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="CircleBg" Property="BorderBrush" Value="#B30A84FF"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="CircleBg" Property="Opacity" Value="0.72"/>
                                 <Trigger.EnterActions>
                                     <BeginStoryboard>
                                         <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="BtnScale" Storyboard.TargetProperty="ScaleX" To="0.972" Duration="0:0:0.06"/>
-                                            <DoubleAnimation Storyboard.TargetName="BtnScale" Storyboard.TargetProperty="ScaleY" To="0.972" Duration="0:0:0.06"/>
+                                            <DoubleAnimation Storyboard.TargetName="CircleScale" Storyboard.TargetProperty="ScaleX" To="0.92" Duration="0:0:0.08"/>
+                                            <DoubleAnimation Storyboard.TargetName="CircleScale" Storyboard.TargetProperty="ScaleY" To="0.92" Duration="0:0:0.08"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.EnterActions>
                                 <Trigger.ExitActions>
                                     <BeginStoryboard>
                                         <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="BtnScale" Storyboard.TargetProperty="ScaleX" To="1.0" Duration="0:0:0.14">
-                                                <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                                            <DoubleAnimation Storyboard.TargetName="CircleScale" Storyboard.TargetProperty="ScaleX" To="1.0" Duration="0:0:0.14">
+                                                <DoubleAnimation.EasingFunction><QuinticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
                                             </DoubleAnimation>
-                                            <DoubleAnimation Storyboard.TargetName="BtnScale" Storyboard.TargetProperty="ScaleY" To="1.0" Duration="0:0:0.14">
-                                                <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                                            <DoubleAnimation Storyboard.TargetName="CircleScale" Storyboard.TargetProperty="ScaleY" To="1.0" Duration="0:0:0.14">
+                                                <DoubleAnimation.EasingFunction><QuinticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
                                             </DoubleAnimation>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>
                             </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.38"/>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Apple Capsule Pill Button (for AI composer Effort & Model selectors: true pill radius, no boxy click focus ring) -->
+        <Style x:Key="ComposerPillButtonStyle" TargetType="Button">
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="MinHeight" Value="26"/>
+            <Setter Property="Foreground" Value="#FFF5F5F7"/>
+            <Setter Property="Background" Value="#14FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#1EFFFFFF"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="PillSurface"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="13"
+                                Padding="{TemplateBinding Padding}"
+                                RenderTransformOrigin="0.5,0.5"
+                                SnapsToDevicePixels="True">
+                            <Border.RenderTransform>
+                                <ScaleTransform x:Name="PillScale" ScaleX="1" ScaleY="1"/>
+                            </Border.RenderTransform>
+                            <Grid>
+                                <Border x:Name="HoverOverlay" CornerRadius="12" Background="#00FFFFFF" IsHitTestVisible="False"/>
+                                <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                  VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="HoverOverlay" Property="Background" Value="#18FFFFFF"/>
+                                <Setter TargetName="PillSurface" Property="BorderBrush" Value="#38FFFFFF"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="PillSurface" Property="Opacity" Value="0.82"/>
+                                <Trigger.EnterActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="PillScale" Storyboard.TargetProperty="ScaleX" To="0.96" Duration="0:0:0.07"/>
+                                            <DoubleAnimation Storyboard.TargetName="PillScale" Storyboard.TargetProperty="ScaleY" To="0.96" Duration="0:0:0.07"/>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.EnterActions>
+                                <Trigger.ExitActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="PillScale" Storyboard.TargetProperty="ScaleX" To="1.0" Duration="0:0:0.14">
+                                                <DoubleAnimation.EasingFunction><QuinticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                                            </DoubleAnimation>
+                                            <DoubleAnimation Storyboard.TargetName="PillScale" Storyboard.TargetProperty="ScaleY" To="1.0" Duration="0:0:0.14">
+                                                <DoubleAnimation.EasingFunction><QuinticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                                            </DoubleAnimation>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.ExitActions>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- macOS Popover Menu Item (smooth translucent hover highlight, clean selection state) -->
+        <Style x:Key="PopoverMenuItemButtonStyle" TargetType="Button">
+            <Setter Property="Foreground" Value="#FFF5F5F7"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="RowBg"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="9"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <Grid>
+                                <Border x:Name="RowHover" CornerRadius="8" Background="#00FFFFFF" Margin="-4,-2" IsHitTestVisible="False"/>
+                                <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                  VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="RowHover" Property="Background" Value="#16FFFFFF"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="RowBg" Property="Opacity" Value="0.80"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -186,26 +351,7 @@
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
                                 <Setter TargetName="Bg" Property="Background" Value="#34FFFFFF"/>
-                                <Trigger.EnterActions>
-                                    <BeginStoryboard>
-                                        <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="IconScale" Storyboard.TargetProperty="ScaleX" To="0.93" Duration="0:0:0.06"/>
-                                            <DoubleAnimation Storyboard.TargetName="IconScale" Storyboard.TargetProperty="ScaleY" To="0.93" Duration="0:0:0.06"/>
-                                        </Storyboard>
-                                    </BeginStoryboard>
-                                </Trigger.EnterActions>
-                                <Trigger.ExitActions>
-                                    <BeginStoryboard>
-                                        <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="IconScale" Storyboard.TargetProperty="ScaleX" To="1.0" Duration="0:0:0.14">
-                                                <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
-                                            </DoubleAnimation>
-                                            <DoubleAnimation Storyboard.TargetName="IconScale" Storyboard.TargetProperty="ScaleY" To="1.0" Duration="0:0:0.14">
-                                                <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
-                                            </DoubleAnimation>
-                                        </Storyboard>
-                                    </BeginStoryboard>
-                                </Trigger.ExitActions>
+                                <Setter TargetName="Bg" Property="Opacity" Value="0.82"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -284,13 +430,13 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="Slider">
                         <Grid VerticalAlignment="Center">
-                            <Border Height="4.5" CornerRadius="2.25" Background="#24FFFFFF" VerticalAlignment="Center"/>
+                            <Border Height="5.5" CornerRadius="2.75" Background="#1EFFFFFF" VerticalAlignment="Center"/>
                             <Track x:Name="PART_Track">
                                 <Track.DecreaseRepeatButton>
                                     <RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
                                         <RepeatButton.Template>
                                             <ControlTemplate TargetType="RepeatButton">
-                                                <Border Height="4.5" CornerRadius="2.25,0,0,2.25" Background="#FFF5F5F7" VerticalAlignment="Center"/>
+                                                <Border Height="5.5" CornerRadius="2.75,0,0,2.75" Background="#FFF5F5F7" VerticalAlignment="Center"/>
                                             </ControlTemplate>
                                         </RepeatButton.Template>
                                     </RepeatButton>
@@ -302,7 +448,7 @@
                                     <Thumb>
                                         <Thumb.Template>
                                             <ControlTemplate TargetType="Thumb">
-                                                <Border x:Name="ThumbKnob" Width="15" Height="15" CornerRadius="7.5" Background="#FFFFFFFF" BorderBrush="#38000000" BorderThickness="1" RenderTransformOrigin="0.5,0.5">
+                                                <Border x:Name="ThumbKnob" Width="14" Height="14" CornerRadius="7" Background="#FFFFFFFF" BorderBrush="#38000000" BorderThickness="0.8" RenderTransformOrigin="0.5,0.5">
                                                     <Border.RenderTransform>
                                                         <ScaleTransform x:Name="KnobScale" ScaleX="1" ScaleY="1"/>
                                                     </Border.RenderTransform>
@@ -390,27 +536,35 @@
         <Grid x:Name="Shell"
               Width="460" Height="420"
               HorizontalAlignment="Center" VerticalAlignment="Top"
+              RenderTransformOrigin="0.5,0"
               Background="{x:Null}">
             <Grid.RenderTransform>
-                <TranslateTransform x:Name="ShellSlideTransform" Y="0"/>
+                <TransformGroup>
+                    <ScaleTransform x:Name="ShellScaleTransform" ScaleX="1" ScaleY="1"/>
+                    <TranslateTransform x:Name="ShellSlideTransform" Y="0"/>
+                </TransformGroup>
             </Grid.RenderTransform>
 
-            <!-- Lightweight animated capsule body (5-ring calibrated ambient + contact shadow, ZERO DropShadowEffect CPU rasterization!) -->
+            <!-- Zero-layout-thrash fixed 460x420 shell vessel: Canvas-hosted GPU RectangleGeometry morphing + 2-layer calibrated shadow -->
             <Grid x:Name="ShellBody"
-                  Width="164" Height="30"
+                  Width="460" Height="420"
                   HorizontalAlignment="Center" VerticalAlignment="Top"
-                  Background="Transparent">
+                  Background="{x:Null}"
+                  ClipToBounds="False">
 
-                <!-- Fast GPU-native 5-layer calibrated ambient + contact shadow (scales smoothly L1 -> L3) -->
-                <Border x:Name="OuterShadowRing5" Margin="-9,-1,-9,-14" CornerRadius="24" Background="#07000000" IsHitTestVisible="False"/>
-                <Border x:Name="OuterShadowRing4" Margin="-6,-1,-6,-10" CornerRadius="21" Background="#0C000000" IsHitTestVisible="False"/>
-                <Border x:Name="OuterShadowRing3" Margin="-4,0,-4,-7" CornerRadius="19" Background="#14000000" IsHitTestVisible="False"/>
-                <Border x:Name="OuterShadowRing2" Margin="-2,0,-2,-4" CornerRadius="17" Background="#1F000000" IsHitTestVisible="False"/>
-                <Border x:Name="OuterShadowLayer" Margin="-1,0,-1,-2" CornerRadius="16" Background="#2E000000" IsHitTestVisible="False"/>
+                <!-- Canvas prevents Grid LayoutClip on outer shadows (-8.5px..468.5px) & prevents Path measure propagation -->
+                <Canvas Width="460" Height="420" ClipToBounds="False">
+                    <!-- Fast GPU-native 2-layer calibrated shadow (diffuse ambient + tight contact, zero layout thrash) -->
+                    <Path x:Name="OuterShadowAmbient" Width="460" Height="420" Fill="#1E000000" Stretch="None" ClipToBounds="False" IsHitTestVisible="False"/>
+                    <Path x:Name="OuterShadowContact" Width="460" Height="420" Fill="#42000000" Stretch="None" ClipToBounds="False" IsHitTestVisible="False"/>
 
-                <!-- LAYER 0 & LAYER 1: Pure Black Obsidian Body or Authentic Win11 Fluent Dark Acrylic (Blur + Luminosity Tint + Micro-Grain Noise) -->
-                <Grid x:Name="GlassClipHost" IsHitTestVisible="False">
-                    <Border x:Name="FallbackBaseLayer" Background="#FF070709"/>
+                    <!-- Exact animated pill hit-test surface (outside pill stays 100% click-through) -->
+                    <Path x:Name="ShellHitPath" Width="460" Height="420" Fill="Transparent" Stretch="None" ClipToBounds="False"/>
+                </Canvas>
+
+                <!-- LAYER 0 & LAYER 1: Per-state sized glass surface (shrinks to 164x30 at L1 idle, zero 460x420 overdraw) -->
+                <Grid x:Name="GlassClipHost" Width="164" Height="30" HorizontalAlignment="Center" VerticalAlignment="Top" IsHitTestVisible="False">
+                    <Border x:Name="FallbackBaseLayer" Background="#FF060608"/>
 
                     <Grid x:Name="LiquidGlassFilterLayer" ClipToBounds="True" Visibility="Collapsed">
                         <Rectangle x:Name="BackdropSurface" Margin="0">
@@ -421,46 +575,28 @@
                     </Grid>
 
                     <!-- Win11 Fluent Dark Acrylic Luminosity Tint Layer -->
-                    <Border x:Name="GlassTintScrim" Opacity="0" Background="#CC1E1F23"/>
+                    <Border x:Name="GlassTintScrim" Opacity="0" Background="#CC1C1D22"/>
 
-                    <!-- Win11 Acrylic Micro-Grain Noise Texture (populated procedurally in code-behind) -->
-                    <Rectangle x:Name="AcrylicNoiseLayer" Opacity="0" IsHitTestVisible="False"/>
+                    <!-- Win11 Acrylic Micro-Grain Noise Texture (enabled only when expanded in Acrylic mode) -->
+                    <Rectangle x:Name="AcrylicNoiseLayer" Opacity="0" Visibility="Collapsed" IsHitTestVisible="False"/>
 
-                    <!-- Subtle Top Optical Dome Sheen (lifts obsidian & acrylic away from flat black) -->
-                    <Border x:Name="TopSheenOverlay" Height="28" VerticalAlignment="Top" IsHitTestVisible="False">
+                    <!-- Whisper Top Optical Dome Sheen (narrow top highlight, zero milky haze) -->
+                    <Border x:Name="TopSheenOverlay" Height="22" VerticalAlignment="Top" IsHitTestVisible="False">
                         <Border.Background>
                             <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                                <GradientStop Color="#16FFFFFF" Offset="0.0"/>
-                                <GradientStop Color="#05FFFFFF" Offset="0.45"/>
+                                <GradientStop Color="#10FFFFFF" Offset="0.0"/>
+                                <GradientStop Color="#03FFFFFF" Offset="0.45"/>
                                 <GradientStop Color="#00FFFFFF" Offset="1.0"/>
                             </LinearGradientBrush>
                         </Border.Background>
                     </Border>
                 </Grid>
 
-                <!-- LAYER 2: Ultra-subtle Top-Lit Dark Specular Rim Highlight -->
-                <Grid x:Name="RimOverlayLayer" IsHitTestVisible="False">
-                    <Border x:Name="InnerShadowBorder" CornerRadius="15" BorderThickness="1" Margin="1" Opacity="0">
-                        <Border.BorderBrush>
-                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                                <GradientStop Color="#2CFFFFFF" Offset="0.0"/>
-                                <GradientStop Color="#00FFFFFF" Offset="0.18"/>
-                                <GradientStop Color="#00000000" Offset="0.78"/>
-                                <GradientStop Color="#38000000" Offset="1.0"/>
-                            </LinearGradientBrush>
-                        </Border.BorderBrush>
-                    </Border>
-
-                    <Border x:Name="SpecularRimBorder" CornerRadius="15" BorderThickness="1">
-                        <Border.BorderBrush>
-                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                                <GradientStop Color="#36FFFFFF" Offset="0.0"/>
-                                <GradientStop Color="#14FFFFFF" Offset="0.45"/>
-                                <GradientStop Color="#22FFFFFF" Offset="1.0"/>
-                            </LinearGradientBrush>
-                        </Border.BorderBrush>
-                    </Border>
-                </Grid>
+                <!-- LAYER 2: Ultra-subtle Top-Lit Dark Specular Rim Highlight (Canvas-hosted GPU Path, zero Border layout) -->
+                <Canvas x:Name="RimOverlayLayer" Width="460" Height="420" ClipToBounds="False" IsHitTestVisible="False">
+                    <Path x:Name="InnerShadowPath" Width="460" Height="420" StrokeThickness="1" Stretch="None" ClipToBounds="False" Opacity="0" IsHitTestVisible="False"/>
+                    <Path x:Name="SpecularRimPath" Width="460" Height="420" StrokeThickness="1" Stretch="None" ClipToBounds="False" IsHitTestVisible="False"/>
+                </Canvas>
             </Grid>
 
             <!-- LAYER 3: Fixed-width 460x420 Crisp Foreground Layer clipped by GPU _contentClip -->
@@ -499,7 +635,7 @@
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
-                    <Border Width="22" Height="22" CornerRadius="6" Background="#24FFFFFF" ClipToBounds="True" VerticalAlignment="Center">
+                    <Border Width="22" Height="22" CornerRadius="6" Background="#20FFFFFF" BorderBrush="#24FFFFFF" BorderThickness="0.75" ClipToBounds="True" VerticalAlignment="Center">
                         <Grid>
                             <TextBlock x:Name="L1CoverFallback" Text="&#xEC4F;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="#FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                             <Image x:Name="L1CoverImage" Stretch="UniformToFill"/>
@@ -520,28 +656,34 @@
                         </TextBlock>
                     </Grid>
 
-                    <!-- 5-bar center-symmetric Apple Dynamic Island waveform (60fps GPU ScaleTransform, zero layout pass) -->
+                    <!-- 5-bar center-symmetric Apple Dynamic Island waveform (30fps paced GPU ScaleTransform, zero layout pass) -->
                     <StackPanel x:Name="L1WaveHost" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Height="16">
-                        <Border x:Name="WaveBar1" Width="2.5" Height="14" CornerRadius="1.25" Background="#FFFA586A" VerticalAlignment="Center" Margin="0,0,2,0" RenderTransformOrigin="0.5,0.5">
+                        <Border x:Name="WaveBar1" Width="3" Height="14" CornerRadius="1.5" Background="#FFFA586A" VerticalAlignment="Center" Margin="0,0,2,0" RenderTransformOrigin="0.5,0.5">
                             <Border.RenderTransform><ScaleTransform x:Name="WaveScale1" ScaleY="0.28"/></Border.RenderTransform>
                         </Border>
-                        <Border x:Name="WaveBar2" Width="2.5" Height="14" CornerRadius="1.25" Background="#FFFB7185" VerticalAlignment="Center" Margin="0,0,2,0" RenderTransformOrigin="0.5,0.5">
+                        <Border x:Name="WaveBar2" Width="3" Height="14" CornerRadius="1.5" Background="#FFFB7185" VerticalAlignment="Center" Margin="0,0,2,0" RenderTransformOrigin="0.5,0.5">
                             <Border.RenderTransform><ScaleTransform x:Name="WaveScale2" ScaleY="0.62"/></Border.RenderTransform>
                         </Border>
-                        <Border x:Name="WaveBar3" Width="2.5" Height="14" CornerRadius="1.25" Background="#FFF472B6" VerticalAlignment="Center" Margin="0,0,2,0" RenderTransformOrigin="0.5,0.5">
+                        <Border x:Name="WaveBar3" Width="3" Height="14" CornerRadius="1.5" Background="#FFF472B6" VerticalAlignment="Center" Margin="0,0,2,0" RenderTransformOrigin="0.5,0.5">
                             <Border.RenderTransform><ScaleTransform x:Name="WaveScale3" ScaleY="0.92"/></Border.RenderTransform>
                         </Border>
-                        <Border x:Name="WaveBar4" Width="2.5" Height="14" CornerRadius="1.25" Background="#FFC084FC" VerticalAlignment="Center" Margin="0,0,2,0" RenderTransformOrigin="0.5,0.5">
+                        <Border x:Name="WaveBar4" Width="3" Height="14" CornerRadius="1.5" Background="#FFC084FC" VerticalAlignment="Center" Margin="0,0,2,0" RenderTransformOrigin="0.5,0.5">
                             <Border.RenderTransform><ScaleTransform x:Name="WaveScale4" ScaleY="0.55"/></Border.RenderTransform>
                         </Border>
-                        <Border x:Name="WaveBar5" Width="2.5" Height="14" CornerRadius="1.25" Background="#FF818CF8" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5">
+                        <Border x:Name="WaveBar5" Width="3" Height="14" CornerRadius="1.5" Background="#FF818CF8" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5">
                             <Border.RenderTransform><ScaleTransform x:Name="WaveScale5" ScaleY="0.32"/></Border.RenderTransform>
                         </Border>
                     </StackPanel>
                 </Grid>
 
                 <!-- Apple / Fluent Minimalist L2 Top Status Row (420px wide, monochrome precision) -->
-                <Grid x:Name="StatusBarHost" Width="420" Height="38" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,6,0,0" Opacity="0" IsHitTestVisible="False">
+                <Grid x:Name="StatusBarHost" Width="420" Height="38" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,6,0,0" Opacity="0" IsHitTestVisible="False" RenderTransformOrigin="0.5,0">
+                    <Grid.RenderTransform>
+                        <TransformGroup>
+                            <ScaleTransform x:Name="StatusBarScale" ScaleX="1" ScaleY="1"/>
+                            <TranslateTransform x:Name="StatusBarSlide" Y="0"/>
+                        </TransformGroup>
+                    </Grid.RenderTransform>
                     <Grid Margin="16,0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
@@ -615,9 +757,15 @@
                     </Grid>
                 </Grid>
 
-                <!-- Apple Spotlight-Style Minimalist AI Command Bar (concentric 12px radius) -->
-                <Grid x:Name="L2AiBar" Width="420" Height="38" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,48,0,0" Opacity="0" Visibility="Collapsed">
-                    <Border Margin="12,0" CornerRadius="12" Background="#24787880" BorderBrush="#20FFFFFF" BorderThickness="1" Padding="11,0,5,0">
+                <!-- Apple Spotlight-Style Minimalist AI / Computer Use Command Bar -->
+                <Grid x:Name="L2AiBar" Width="420" Height="38" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,48,0,0" Opacity="0" Visibility="Collapsed" RenderTransformOrigin="0.5,0">
+                    <Grid.RenderTransform>
+                        <TransformGroup>
+                            <ScaleTransform x:Name="L2AiBarScale" ScaleX="1" ScaleY="1"/>
+                            <TranslateTransform x:Name="L2AiBarSlide" Y="0"/>
+                        </TransformGroup>
+                    </Grid.RenderTransform>
+                    <Border x:Name="L2AiBarBorder" Margin="12,0" CornerRadius="12" Background="#12FFFFFF" BorderBrush="#16FFFFFF" BorderThickness="1" Padding="5,0,5,0">
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
@@ -625,20 +773,34 @@
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
 
-                            <!-- Minimalist Vector 4-Point Sparkle -->
-                            <Path Data="M7,0 C7.5,4.2 9.8,6.5 14,7 C9.8,7.5 7.5,9.8 7,14 C6.5,9.8 4.2,7.5 0,7 C4.2,6.5 6.5,4.2 7,0 Z"
-                                  Width="12" Height="12" Stretch="Uniform" Fill="#FFAEAEB6"
-                                  VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <!-- Explicit Computer Use Mode Toggle Pill (clearly separates Chat vs OpenSky Computer Use) -->
+                            <Button x:Name="L2ComputerUseBtn"
+                                    MinHeight="26"
+                                    Height="26"
+                                    Padding="7,0"
+                                    Margin="0,0,7,0"
+                                    Background="#18FFFFFF"
+                                    BorderBrush="#22FFFFFF"
+                                    VerticalAlignment="Center"
+                                    ToolTip="点击切换：普通对话 / Computer Use（操控电脑）"
+                                    AutomationProperties.Name="切换 Computer Use 操控电脑模式">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock x:Name="L2ComputerUseGlyph" Text="&#xE8B0;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" Foreground="#FFB8B8C2" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                    <TextBlock x:Name="L2ComputerUseLabel" Text="操控" Foreground="#FFB8B8C2" FontSize="10.8" FontWeight="Medium" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
 
                             <!-- Crisp Input + Accessible Placeholder (>= 6.4:1 contrast, 13pt macOS default) -->
                             <Grid Grid.Column="1" VerticalAlignment="Center">
                                 <TextBlock x:Name="L2AiPlaceholder"
-                                           Text="问 AI 或截屏提问…"
+                                           Text="问 AI，或说你想做什么…"
                                            Foreground="#FFA2A2AC"
-                                           FontSize="13"
+                                           FontSize="12.5"
                                            VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis"
                                            IsHitTestVisible="False"/>
                                 <TextBox x:Name="L2AiInput"
                                          Background="Transparent"
@@ -647,7 +809,7 @@
                                          FontSize="13"
                                          Foreground="#FFF5F5F7"
                                          CaretBrush="#FF0A84FF"
-                                         AutomationProperties.Name="问 AI 或截屏提问"
+                                         AutomationProperties.Name="问 AI、说指令或截屏提问"
                                          VerticalContentAlignment="Center">
                                     <TextBox.Template>
                                         <ControlTemplate TargetType="TextBox">
@@ -658,17 +820,35 @@
                             </Grid>
 
                             <!-- Subtle Accessible Keycap Shortcut Hint (10pt floor, >= 6.1:1 contrast) -->
-                            <Border x:Name="L2AiKeycapHint" Grid.Column="2" Background="#14FFFFFF" BorderBrush="#22FFFFFF" BorderThickness="1" CornerRadius="6" Padding="6,2" Margin="0,0,4,0" VerticalAlignment="Center" IsHitTestVisible="False">
-                                <TextBlock Text="Alt+Space" Foreground="#FF9E9EA8" FontSize="10" FontWeight="Medium"/>
+                            <Border x:Name="L2AiKeycapHint" Grid.Column="2" Background="#14FFFFFF" BorderBrush="#22FFFFFF" BorderThickness="1" CornerRadius="6" Padding="5,2" Margin="0,0,3,0" VerticalAlignment="Center" IsHitTestVisible="False">
+                                <TextBlock Text="Alt+Space" Foreground="#FF9E9EA8" FontSize="9.5" FontWeight="Medium"/>
                             </Border>
 
-                            <!-- "看屏幕" Vision Button (28x28 macOS default target) -->
-                            <Button x:Name="L2VisionBtn"
+                            <!-- OpenSky Voice Input Button (28x28 target, live audio level ring when listening) -->
+                            <Button x:Name="L2VoiceBtn"
                                     Grid.Column="3"
                                     Style="{StaticResource StatusIconButtonStyle}"
                                     Width="28" Height="28"
+                                    Margin="1,0,2,0"
+                                    ToolTip="语音输入 (Alt+Shift+Space)"
+                                    AutomationProperties.Name="语音输入">
+                                <Grid>
+                                    <Ellipse x:Name="L2VoiceRing" Width="22" Height="22" Fill="#360A84FF" Stroke="#AA3898FF" StrokeThickness="1.2" Visibility="Collapsed" RenderTransformOrigin="0.5,0.5">
+                                        <Ellipse.RenderTransform>
+                                            <ScaleTransform x:Name="L2VoiceRingScale" ScaleX="1" ScaleY="1"/>
+                                        </Ellipse.RenderTransform>
+                                    </Ellipse>
+                                    <TextBlock x:Name="L2VoiceGlyph" Text="&#xE720;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12.5" Foreground="#FFC8C8D0" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Grid>
+                            </Button>
+
+                            <!-- "看屏幕" Vision Button (28x28 macOS default target) -->
+                            <Button x:Name="L2VisionBtn"
+                                    Grid.Column="4"
+                                    Style="{StaticResource StatusIconButtonStyle}"
+                                    Width="28" Height="28"
                                     Margin="1,0,3,0"
-                                    ToolTip="看屏幕：左键一键截当前屏幕，右键框选区域"
+                                    ToolTip="截屏提问（右键框选）"
                                     AutomationProperties.Name="截取屏幕发给 AI">
                                 <Grid>
                                     <TextBlock x:Name="L2VisionGlyph" Text="&#xE722;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" Foreground="#FFC8C8D0" HorizontalAlignment="Center" VerticalAlignment="Center"/>
@@ -678,21 +858,27 @@
 
                             <!-- Crisp Inverted Monochrome Send Pill (28x28 macOS default target) -->
                             <Button x:Name="L2AiSendBtn"
-                                    Grid.Column="4"
-                                    Style="{StaticResource StatusIconButtonStyle}"
+                                    Grid.Column="5"
+                                    Style="{StaticResource CircularPrimaryButtonStyle}"
                                     Width="28" Height="28"
                                     Background="#FFF5F5F7"
                                     ToolTip="发送 (Enter)"
                                     AutomationProperties.Name="发送指令">
-                                <TextBlock Text="&#xE724;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="#FF0A0A0C"/>
+                                <TextBlock Text="&#xE74A;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" FontWeight="SemiBold" Foreground="#FF0A0A0C"/>
                             </Button>
                         </Grid>
                     </Border>
                 </Grid>
 
                 <!-- Apple Notch / Dynamic Island Inline Music Card (concentric 12px radius, 28x28 controls) -->
-                <Grid x:Name="L2MediaRow" Width="420" Height="48" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,92,0,0" Opacity="0" Visibility="Collapsed">
-                    <Border Margin="12,0" CornerRadius="12" Background="#1C787880" BorderBrush="#1AFFFFFF" BorderThickness="1" Padding="7,5,6,5">
+                <Grid x:Name="L2MediaRow" Width="420" Height="48" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,92,0,0" Opacity="0" Visibility="Collapsed" RenderTransformOrigin="0.5,0">
+                    <Grid.RenderTransform>
+                        <TransformGroup>
+                            <ScaleTransform x:Name="L2MediaRowScale" ScaleX="1" ScaleY="1"/>
+                            <TranslateTransform x:Name="L2MediaRowSlide" Y="0"/>
+                        </TransformGroup>
+                    </Grid.RenderTransform>
+                    <Border Margin="12,0" CornerRadius="12" Background="#0EFFFFFF" BorderBrush="#12FFFFFF" BorderThickness="1" Padding="7,5,6,5">
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
@@ -859,9 +1045,9 @@
                     </Grid>
                 </Grid>
 
-                <!-- DawnUI Telemetry AI Computer Use Live Capsule (356x54: compact top pill while AI operates PC) -->
+                <!-- Apple Live Activity AI Computer Use Capsule (388x56: unmistakable live status + concise current action + Stop) -->
                 <Grid x:Name="AiAgentCapsuleHost"
-                      Width="356" Height="54"
+                      Width="388" Height="56"
                       HorizontalAlignment="Center" VerticalAlignment="Top"
                       Background="Transparent"
                       Opacity="0"
@@ -873,30 +1059,25 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
 
-                        <Border Width="32" Height="32" CornerRadius="16" Background="#1C787880" BorderBrush="#24FFFFFF" BorderThickness="1" VerticalAlignment="Center">
+                        <Border x:Name="AiAgentOrbBadge" Width="34" Height="34" CornerRadius="17" Background="#28FF9F0A" BorderBrush="#66FF9F0A" BorderThickness="1" VerticalAlignment="Center">
                             <Grid>
-                                <Ellipse Width="16" Height="16" Fill="#440A84FF" RenderTransformOrigin="0.5,0.5">
+                                <Ellipse x:Name="AiAgentBeaconHalo" Width="20" Height="20" Fill="#44FF9F0A" RenderTransformOrigin="0.5,0.5">
                                     <Ellipse.RenderTransform>
                                         <ScaleTransform x:Name="DawnBeaconScale" ScaleX="1" ScaleY="1"/>
                                     </Ellipse.RenderTransform>
-                                    <Ellipse.Triggers>
-                                        <EventTrigger RoutedEvent="FrameworkElement.Loaded">
-                                            <BeginStoryboard>
-                                                <Storyboard RepeatBehavior="Forever" AutoReverse="True">
-                                                    <DoubleAnimation Storyboard.TargetName="DawnBeaconScale" Storyboard.TargetProperty="ScaleX" From="0.82" To="1.28" Duration="0:0:0.9"/>
-                                                    <DoubleAnimation Storyboard.TargetName="DawnBeaconScale" Storyboard.TargetProperty="ScaleY" From="0.82" To="1.28" Duration="0:0:0.9"/>
-                                                </Storyboard>
-                                            </BeginStoryboard>
-                                        </EventTrigger>
-                                    </Ellipse.Triggers>
                                 </Ellipse>
-                                <Ellipse Width="8" Height="8" Fill="#FF0A84FF"/>
+                                <TextBlock x:Name="AiAgentOrbGlyph" Text="&#xE8B0;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="#FFFFB340" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                             </Grid>
                         </Border>
 
-                        <StackPanel Grid.Column="1" Margin="10,0,10,0" VerticalAlignment="Center">
-                            <TextBlock x:Name="AiAgentTitleText" Text="AI 连续操作 · 01/30" Foreground="#FFF5F5F7" FontSize="12.5" FontWeight="SemiBold" Typography.NumeralAlignment="Tabular" TextTrimming="CharacterEllipsis"/>
-                            <TextBlock x:Name="AiAgentStepText" Text="按 Esc 随时急停" Foreground="#FFAEAEB6" FontSize="11" Margin="0,1.5,0,0" TextTrimming="CharacterEllipsis"/>
+                        <StackPanel x:Name="AiAgentTextZone" Grid.Column="1" Margin="10,0,10,0" VerticalAlignment="Center" Cursor="Hand" ToolTip="点击展开查看详情 · Esc 随时停止">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Border x:Name="AiAgentModeBadge" Background="#2EFF9F0A" BorderBrush="#66FF9F0A" BorderThickness="0.75" CornerRadius="6" Padding="6,1.5" VerticalAlignment="Center">
+                                    <TextBlock x:Name="AiAgentTitleText" Text="电脑操控中" Foreground="#FFFFB340" FontSize="10.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </Border>
+                                <TextBlock x:Name="AiAgentStepBadge" Text="准备中" Foreground="#FFA2A2AC" FontSize="10.5" FontWeight="Medium" Margin="6,0,0,0" Typography.NumeralAlignment="Tabular" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                            </StackPanel>
+                            <TextBlock x:Name="AiAgentStepText" Text="正在观察屏幕…" Foreground="#FFF5F5F7" FontSize="12.5" FontWeight="Medium" Margin="0,2.5,0,0" TextTrimming="CharacterEllipsis"/>
                         </StackPanel>
 
                         <Button x:Name="AiAgentStopBtn"
@@ -905,9 +1086,9 @@
                                 BorderThickness="0"
                                 Padding="12,5"
                                 VerticalAlignment="Center"
-                                ToolTip="立即急停 (Esc)"
-                                AutomationProperties.Name="立即停止 AI 操作">
-                            <TextBlock Text="急停" Foreground="#FFFFFFFF" FontSize="11.5" FontWeight="SemiBold"/>
+                                ToolTip="停止 (Esc)"
+                                AutomationProperties.Name="停止操作">
+                            <TextBlock Text="停止" Foreground="#FFFFFFFF" FontSize="11.5" FontWeight="SemiBold"/>
                         </Button>
                     </Grid>
                 </Grid>
@@ -918,7 +1099,11 @@
                       HorizontalAlignment="Center" VerticalAlignment="Top"
                       Background="Transparent"
                       Opacity="0"
-                      Visibility="Collapsed">
+                      Visibility="Collapsed"
+                      RenderTransformOrigin="0.5,0">
+                    <Grid.RenderTransform>
+                        <ScaleTransform x:Name="ApprovalCapsuleScale" ScaleX="1" ScaleY="1"/>
+                    </Grid.RenderTransform>
                     <Grid Margin="13,0,12,0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
@@ -1108,7 +1293,13 @@
                 </Grid>
 
                 <!-- L3 Expanded Apple Bento Panel (outer 28px - 14px margin = 14px concentric cards!) -->
-                <Grid x:Name="PanelHost" Margin="0" Opacity="0" Visibility="Collapsed" IsHitTestVisible="False">
+                <Grid x:Name="PanelHost" Margin="0" Opacity="0" Visibility="Collapsed" IsHitTestVisible="False" RenderTransformOrigin="0.5,0">
+                    <Grid.RenderTransform>
+                        <TransformGroup>
+                            <ScaleTransform x:Name="PanelHostScale" ScaleX="1" ScaleY="1"/>
+                            <TranslateTransform x:Name="PanelHostSlide" Y="0"/>
+                        </TransformGroup>
+                    </Grid.RenderTransform>
                     <Grid Margin="14,13,14,14">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
@@ -1117,38 +1308,54 @@
                             <RowDefinition Height="*"/>
                         </Grid.RowDefinitions>
 
-                        <!-- Single clean Apple Segmented Navigation Header + Pin & Close Buttons -->
-                        <Grid Grid.Row="0" Margin="0,0,0,10">
+                        <!-- Single clean Apple Segmented Navigation Header with Sliding Capsule + Pin & Close Buttons -->
+                        <Grid Grid.Row="0" Margin="0,0,0,8">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
 
-                            <Border Background="#24787880" BorderBrush="#1CFFFFFF" BorderThickness="1" CornerRadius="11" Padding="3" HorizontalAlignment="Left">
-                                <StackPanel x:Name="PanelNavigation" Orientation="Horizontal"/>
+                            <Border Background="#12FFFFFF" BorderBrush="#14FFFFFF" BorderThickness="1" CornerRadius="11" Padding="3" HorizontalAlignment="Left">
+                                <Grid x:Name="PanelNavHost">
+                                    <Border x:Name="PanelNavIndicator"
+                                            HorizontalAlignment="Left"
+                                            VerticalAlignment="Stretch"
+                                            Width="48"
+                                            CornerRadius="8"
+                                            Background="#24FFFFFF"
+                                            BorderBrush="#1CFFFFFF"
+                                            BorderThickness="0.75"
+                                            Opacity="0"
+                                            IsHitTestVisible="False">
+                                        <Border.RenderTransform>
+                                            <TranslateTransform x:Name="PanelNavIndicatorSlide" X="0"/>
+                                        </Border.RenderTransform>
+                                    </Border>
+                                    <StackPanel x:Name="PanelNavigation" Orientation="Horizontal"/>
+                                </Grid>
                             </Border>
 
-                            <Button x:Name="PanelPinButton" Grid.Column="1" Style="{StaticResource StatusIconButtonStyle}" Width="30" Height="30" Margin="0,0,6,0" Background="#24787880" ToolTip="钉住面板（截屏或切换窗口时不自动收起）" AutomationProperties.Name="钉住面板">
-                                <TextBlock x:Name="PanelPinGlyph" Text="&#xE718;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" Foreground="#FFB8B8C2"/>
+                            <Button x:Name="PanelPinButton" Grid.Column="1" Style="{StaticResource StatusIconButtonStyle}" Width="28" Height="28" Margin="0,0,6,0" Background="#12FFFFFF" ToolTip="钉住面板（截屏或切换窗口时不自动收起）" AutomationProperties.Name="钉住面板">
+                                <TextBlock x:Name="PanelPinGlyph" Text="&#xE718;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="#FFB8B8C2"/>
                             </Button>
 
-                            <Button x:Name="PanelCloseButton" Grid.Column="2" Style="{StaticResource StatusIconButtonStyle}" Width="30" Height="30" Background="#24787880" ToolTip="关闭 (Esc)" AutomationProperties.Name="关闭面板">
-                                <TextBlock Text="&#xE711;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10.5" Foreground="#E5FFFFFF"/>
+                            <Button x:Name="PanelCloseButton" Grid.Column="2" Style="{StaticResource StatusIconButtonStyle}" Width="28" Height="28" Background="#12FFFFFF" ToolTip="关闭 (Esc)" AutomationProperties.Name="关闭面板">
+                                <TextBlock Text="&#xE711;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" Foreground="#E5FFFFFF"/>
                             </Button>
                         </Grid>
 
                         <!-- Sticky Secondary Segmented Sub-Navigation (NEVER scrolls out of view!) -->
-                        <Grid x:Name="PanelSubNavHost" Grid.Row="1" Margin="0,0,0,10" Visibility="Collapsed"/>
+                        <Grid x:Name="PanelSubNavHost" Grid.Row="1" Margin="0,0,0,8" Visibility="Collapsed"/>
 
                         <!-- Inline toast bar -->
-                        <Border x:Name="PanelInlineToast" Grid.Row="2" Background="#E61C1C1E" BorderBrush="#660A84FF" BorderThickness="1" CornerRadius="11" Padding="11,7" Margin="0,0,0,8" Visibility="Collapsed">
+                        <Border x:Name="PanelInlineToast" Grid.Row="2" Background="#E6161619" BorderBrush="#550A84FF" BorderThickness="1" CornerRadius="11" Padding="11,7" Margin="0,0,0,8" Visibility="Collapsed">
                             <TextBlock x:Name="PanelInlineToastText" Text="" Foreground="#FFF5F5F7" FontSize="12.5" TextWrapping="Wrap"/>
                         </Border>
 
-                        <!-- Scrollable Bento Content (for Media / Shelf / Desktop / Settings) -->
+                        <!-- Scrollable Bento Content (no OpacityMask: avoids expensive offscreen software render target in layered window) -->
                         <ScrollViewer x:Name="PanelScroll" Grid.Row="3" PanningMode="VerticalOnly" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                            <StackPanel x:Name="PanelContent" Margin="0,0,4,4">
+                            <StackPanel x:Name="PanelContent" Margin="0,4,4,10">
                                 <StackPanel.RenderTransform>
                                     <TranslateTransform x:Name="PanelContentSlide" Y="0"/>
                                 </StackPanel.RenderTransform>

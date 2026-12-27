@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -47,11 +48,16 @@ public sealed record McpServerStatus(string Name, bool Enabled, bool Connected, 
 
 /// <summary>
 /// Standard Model Context Protocol (MCP) Client supporting both stdio and Streamable HTTP / SSE transports.
-/// Compatible with Claude Desktop / Cursor / Antigravity / Muse standard mcp_servers.json format.
-/// Lazy-connects enabled servers on demand to keep idle memory and CPU near zero.
+/// Hardened in v4.4:
+/// - Concurrent stderr draining to bounded ring buffer (eliminates 4KB pipe buffer deadlocks).
+/// - Deterministic <= 60 char ASCII tool names with short hash (fixes CJK collisions & OpenAI/DeepSeek 64-char limit).
+/// - Thread-safe connection/tool registry + transparent DPAPI protection for secret Env/Header values.
+/// - Atomic config writes + guaranteed process tree cleanup.
 /// </summary>
 public sealed class McpClientService : IDisposable
 {
+    private const string DpapiPrefix = "dpapi:";
+
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         WriteIndented = true,
@@ -62,6 +68,7 @@ public sealed class McpClientService : IDisposable
 
     private readonly string _configPath;
     private readonly SemaphoreSlim _connectLock = new(1, 1);
+    private readonly object _stateLock = new();
     private readonly Dictionary<string, McpConnection> _connections = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (string ServerName, string OriginalToolName, ToolDefinition Def)> _toolIndex = new(StringComparer.OrdinalIgnoreCase);
     private McpConfigFile _config = new();
@@ -82,9 +89,13 @@ public sealed class McpClientService : IDisposable
     };
 
     public McpClientService()
+        : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "IslandWidget", "mcp_servers.json"))
     {
-        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "IslandWidget");
-        _configPath = Path.Combine(dir, "mcp_servers.json");
+    }
+
+    public McpClientService(string configPath)
+    {
+        _configPath = configPath;
         LoadConfig();
     }
 
@@ -97,14 +108,30 @@ public sealed class McpClientService : IDisposable
                 var loaded = JsonSerializer.Deserialize<McpConfigFile>(File.ReadAllText(_configPath));
                 if (loaded?.McpServers != null)
                 {
-                    _config = loaded;
+                    bool migratedPlainSecret = false;
+                    foreach (var entry in loaded.McpServers.Values)
+                    {
+                        migratedPlainSecret |= DecryptSecretDictionary(entry.Env);
+                        migratedPlainSecret |= DecryptSecretDictionary(entry.Headers);
+                    }
+                    lock (_stateLock)
+                    {
+                        _config = loaded;
+                    }
+                    if (migratedPlainSecret) SaveConfig();
                     return;
                 }
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            App.LogDiag("McpClient.LoadConfig", ex.Message);
+        }
 
-        _config = new McpConfigFile();
+        lock (_stateLock)
+        {
+            _config = new McpConfigFile();
+        }
         SaveConfig();
     }
 
@@ -112,65 +139,158 @@ public sealed class McpClientService : IDisposable
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
-            File.WriteAllText(_configPath, JsonSerializer.Serialize(_config, JsonOpts));
+            McpConfigFile diskSnapshot;
+            lock (_stateLock)
+            {
+                diskSnapshot = new McpConfigFile();
+                foreach (var (name, entry) in _config.McpServers)
+                {
+                    diskSnapshot.McpServers[name] = new McpServerEntry
+                    {
+                        Enabled = entry.Enabled,
+                        Command = entry.Command,
+                        Args = entry.Args != null ? new List<string>(entry.Args) : null,
+                        Env = EncryptSecretDictionary(entry.Env),
+                        Url = entry.Url,
+                        Headers = EncryptSecretDictionary(entry.Headers)
+                    };
+                }
+            }
+
+            string dir = Path.GetDirectoryName(_configPath)!;
+            Directory.CreateDirectory(dir);
+            string tmp = _configPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(diskSnapshot, JsonOpts), new UTF8Encoding(false));
+            ConfigService.TryRestrictFileAclToCurrentUser(tmp);
+            File.Move(tmp, _configPath, overwrite: true);
+            ConfigService.TryRestrictFileAclToCurrentUser(_configPath);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            App.LogDiag("McpClient.SaveConfig", ex.Message);
+        }
     }
 
-    public IReadOnlyDictionary<string, McpServerEntry> GetConfiguredServers() => _config.McpServers;
+    private static bool IsSensitiveKey(string key)
+    {
+        return key.Contains("KEY", StringComparison.OrdinalIgnoreCase) ||
+               key.Contains("TOKEN", StringComparison.OrdinalIgnoreCase) ||
+               key.Contains("SECRET", StringComparison.OrdinalIgnoreCase) ||
+               key.Contains("AUTH", StringComparison.OrdinalIgnoreCase) ||
+               key.Contains("PASS", StringComparison.OrdinalIgnoreCase) ||
+               key.Contains("COOKIE", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool DecryptSecretDictionary(Dictionary<string, string>? dict)
+    {
+        if (dict == null || dict.Count == 0) return false;
+        bool foundPlainSecret = false;
+        foreach (string key in dict.Keys.ToList())
+        {
+            string val = dict[key] ?? "";
+            if (val.StartsWith(DpapiPrefix, StringComparison.Ordinal))
+            {
+                dict[key] = ConfigService.UnprotectSecret(val[DpapiPrefix.Length..]);
+            }
+            else if (IsSensitiveKey(key) && !string.IsNullOrWhiteSpace(val))
+            {
+                foundPlainSecret = true;
+            }
+        }
+        return foundPlainSecret;
+    }
+
+    private static Dictionary<string, string>? EncryptSecretDictionary(Dictionary<string, string>? source)
+    {
+        if (source == null) return null;
+        var clone = new Dictionary<string, string>(source.Count, StringComparer.Ordinal);
+        foreach (var (k, v) in source)
+        {
+            if (IsSensitiveKey(k) && !string.IsNullOrWhiteSpace(v) && !v.StartsWith(DpapiPrefix, StringComparison.Ordinal))
+            {
+                string enc = ConfigService.ProtectSecret(v);
+                clone[k] = string.IsNullOrEmpty(enc) ? v : DpapiPrefix + enc;
+            }
+            else
+            {
+                clone[k] = v;
+            }
+        }
+        return clone;
+    }
+
+    public IReadOnlyDictionary<string, McpServerEntry> GetConfiguredServers()
+    {
+        lock (_stateLock)
+            return new Dictionary<string, McpServerEntry>(_config.McpServers, StringComparer.OrdinalIgnoreCase);
+    }
 
     public List<McpServerStatus> GetServerStatuses()
     {
-        var list = new List<McpServerStatus>();
-        foreach (var (name, entry) in _config.McpServers)
+        lock (_stateLock)
         {
-            _connections.TryGetValue(name, out var conn);
-            list.Add(new McpServerStatus(
-                name,
-                entry.Enabled,
-                conn?.IsConnected == true,
-                entry.IsHttp ? "HTTP" : "stdio",
-                conn?.Tools.Count ?? 0,
-                conn?.LastError));
+            var list = new List<McpServerStatus>(_config.McpServers.Count);
+            foreach (var (name, entry) in _config.McpServers)
+            {
+                _connections.TryGetValue(name, out var conn);
+                list.Add(new McpServerStatus(
+                    name,
+                    entry.Enabled,
+                    conn?.IsConnected == true,
+                    entry.IsHttp ? "HTTP" : "stdio",
+                    conn?.Tools.Count ?? 0,
+                    conn?.LastError));
+            }
+            return list;
         }
-        return list;
     }
 
     public void AddOrUpdateServer(string name, McpServerEntry entry)
     {
         if (string.IsNullOrWhiteSpace(name)) return;
-        _config.McpServers[name.Trim()] = entry;
+        lock (_stateLock)
+            _config.McpServers[name.Trim()] = entry;
         SaveConfig();
     }
 
     public void SetServerEnabled(string name, bool enabled)
     {
-        if (_config.McpServers.TryGetValue(name, out var entry))
+        McpConnection? toDispose = null;
+        bool changed = false;
+        lock (_stateLock)
         {
-            entry.Enabled = enabled;
-            SaveConfig();
-            if (!enabled && _connections.TryGetValue(name, out var conn))
+            if (_config.McpServers.TryGetValue(name, out var entry))
             {
-                conn.Dispose();
-                _connections.Remove(name);
-                RebuildToolIndex();
+                entry.Enabled = enabled;
+                changed = true;
+                if (!enabled && _connections.TryGetValue(name, out var conn))
+                {
+                    toDispose = conn;
+                    _connections.Remove(name);
+                    RebuildToolIndexLocked();
+                }
             }
         }
+        toDispose?.Dispose();
+        if (changed) SaveConfig();
     }
 
     public void RemoveServer(string name)
     {
-        if (_config.McpServers.Remove(name))
+        McpConnection? toDispose = null;
+        bool removed;
+        lock (_stateLock)
         {
-            SaveConfig();
-            if (_connections.TryGetValue(name, out var conn))
+            removed = _config.McpServers.Remove(name);
+            if (removed && _connections.TryGetValue(name, out var conn))
             {
-                conn.Dispose();
+                toDispose = conn;
                 _connections.Remove(name);
-                RebuildToolIndex();
+                RebuildToolIndexLocked();
             }
         }
+        toDispose?.Dispose();
+        if (removed) SaveConfig();
     }
 
     public void OpenConfigInEditor()
@@ -188,9 +308,14 @@ public sealed class McpClientService : IDisposable
         await _connectLock.WaitAsync(token);
         try
         {
-            foreach (var c in _connections.Values) c.Dispose();
-            _connections.Clear();
-            _toolIndex.Clear();
+            List<McpConnection> oldConns;
+            lock (_stateLock)
+            {
+                oldConns = _connections.Values.ToList();
+                _connections.Clear();
+                _toolIndex.Clear();
+            }
+            foreach (var c in oldConns) c.Dispose();
             LoadConfig();
         }
         finally
@@ -206,18 +331,30 @@ public sealed class McpClientService : IDisposable
         await _connectLock.WaitAsync(token);
         try
         {
-            foreach (var (name, entry) in _config.McpServers)
+            List<(string Name, McpServerEntry Entry)> targets;
+            lock (_stateLock)
+                targets = _config.McpServers.Where(kv => kv.Value.Enabled).Select(kv => (kv.Key, kv.Value)).ToList();
+
+            foreach (var (name, entry) in targets)
             {
-                if (!entry.Enabled) continue;
-                if (_connections.TryGetValue(name, out var existing) && existing.IsConnected) continue;
+                McpConnection? existing;
+                lock (_stateLock)
+                    _connections.TryGetValue(name, out existing);
+
+                if (existing != null && existing.IsConnected) continue;
 
                 existing?.Dispose();
                 var conn = new McpConnection(name, entry);
-                _connections[name] = conn;
                 await conn.ConnectAndDiscoverAsync(token);
+                lock (_stateLock)
+                    _connections[name] = conn;
             }
-            RebuildToolIndex();
-            return _toolIndex.Values.Select(v => v.Def).ToList();
+
+            lock (_stateLock)
+            {
+                RebuildToolIndexLocked();
+                return _toolIndex.Values.Select(v => v.Def).ToList();
+            }
         }
         finally
         {
@@ -225,36 +362,51 @@ public sealed class McpClientService : IDisposable
         }
     }
 
-    public bool HasTool(string prefixedToolName) => _toolIndex.ContainsKey(prefixedToolName);
+    public bool HasTool(string prefixedToolName)
+    {
+        lock (_stateLock) return _toolIndex.ContainsKey(prefixedToolName);
+    }
 
     public string GetToolFriendlyName(string prefixedToolName)
     {
-        if (_toolIndex.TryGetValue(prefixedToolName, out var info))
-            return $"MCP [{info.ServerName}] · {info.OriginalToolName}";
+        lock (_stateLock)
+        {
+            if (_toolIndex.TryGetValue(prefixedToolName, out var info))
+                return $"MCP [{info.ServerName}] · {info.OriginalToolName}";
+        }
         return prefixedToolName;
     }
 
     public async Task<ToolExecutionResult> CallToolAsync(string prefixedToolName, string argsJson, CancellationToken token)
     {
-        if (!_toolIndex.TryGetValue(prefixedToolName, out var info))
-            return new ToolExecutionResult($"未找到 MCP 工具：{prefixedToolName}", IsError: true);
+        string serverName;
+        string originalToolName;
+        McpConnection? conn;
+        lock (_stateLock)
+        {
+            if (!_toolIndex.TryGetValue(prefixedToolName, out var info))
+                return new ToolExecutionResult($"未找到 MCP 工具：{prefixedToolName}", IsError: true);
 
-        if (!_connections.TryGetValue(info.ServerName, out var conn) || !conn.IsConnected)
-            return new ToolExecutionResult($"MCP 服务 [{info.ServerName}] 未连接。", IsError: true);
+            serverName = info.ServerName;
+            originalToolName = info.OriginalToolName;
+            _connections.TryGetValue(serverName, out conn);
+        }
 
-        return await conn.CallToolAsync(info.OriginalToolName, argsJson, token);
+        if (conn == null || !conn.IsConnected)
+            return new ToolExecutionResult($"MCP 服务 [{serverName}] 未连接，请在「设置 → AI · MCP」中重载。", IsError: true);
+
+        return await conn.CallToolAsync(originalToolName, argsJson, token);
     }
 
-    private void RebuildToolIndex()
+    private void RebuildToolIndexLocked()
     {
         _toolIndex.Clear();
         foreach (var (serverName, conn) in _connections)
         {
             if (!conn.IsConnected) continue;
-            string safeServer = SanitizeId(serverName);
             foreach (var t in conn.Tools)
             {
-                string prefixed = $"mcp__{safeServer}__{SanitizeId(t.Name)}";
+                string prefixed = BuildSafeToolName(serverName, t.Name);
                 var def = new ToolDefinition(
                     prefixed,
                     $"[MCP:{serverName}] {t.Description}",
@@ -266,19 +418,53 @@ public sealed class McpClientService : IDisposable
         }
     }
 
-    private static string SanitizeId(string raw)
+    /// <summary>
+    /// Builds a deterministic OpenAI/DeepSeek-compliant tool identifier (&lt;= 60 chars, ASCII [a-zA-Z0-9_-])
+    /// with an 8-char SHA256 suffix so non-ASCII / long names never collide or trigger HTTP 400.
+    /// </summary>
+    public static string BuildSafeToolName(string serverName, string toolName)
     {
-        var sb = new StringBuilder(raw.Length);
-        foreach (char c in raw)
-            sb.Append(char.IsLetterOrDigit(c) || c == '_' || c == '-' ? c : '_');
-        return sb.Length == 0 ? "srv" : sb.ToString();
+        string safeSrv = SanitizeAsciiSlug(serverName, 14, "srv");
+        string safeTool = SanitizeAsciiSlug(toolName, 26, "tool");
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes($"{serverName}\u001f{toolName}"));
+        string shortHash = Convert.ToHexString(hash)[..8].ToLowerInvariant();
+        string full = $"mcp__{safeSrv}_{shortHash}__{safeTool}";
+        return full.Length <= 60 ? full : full[..60];
+    }
+
+    private static string SanitizeAsciiSlug(string raw, int maxLen, string fallback)
+    {
+        var sb = new StringBuilder(Math.Min(raw.Length, maxLen));
+        bool lastUnderscore = false;
+        foreach (char c in raw ?? "")
+        {
+            if (c is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '-')
+            {
+                sb.Append(c);
+                lastUnderscore = false;
+            }
+            else if (!lastUnderscore && sb.Length > 0)
+            {
+                sb.Append('_');
+                lastUnderscore = true;
+            }
+            if (sb.Length >= maxLen) break;
+        }
+        string slug = sb.ToString().Trim('_');
+        return slug.Length == 0 ? fallback : slug;
     }
 
     public void Dispose()
     {
         _disposed = true;
-        foreach (var c in _connections.Values) c.Dispose();
-        _connections.Clear();
+        List<McpConnection> conns;
+        lock (_stateLock)
+        {
+            conns = _connections.Values.ToList();
+            _connections.Clear();
+            _toolIndex.Clear();
+        }
+        foreach (var c in conns) c.Dispose();
         _connectLock.Dispose();
     }
 
@@ -287,12 +473,16 @@ public sealed class McpClientService : IDisposable
     {
         public sealed record DiscoveredTool(string Name, string Description, string SchemaJson);
 
+        private const int MaxStderrLines = 16;
+
         private readonly string _name;
         private readonly McpServerEntry _entry;
         private Process? _proc;
         private StreamWriter? _stdin;
         private CancellationTokenSource? _readLoopCts;
         private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _pending = new();
+        private readonly Queue<string> _stderrRing = new();
+        private readonly object _stderrLock = new();
         private int _nextId;
         private string? _httpSessionId;
 
@@ -319,7 +509,7 @@ public sealed class McpClientService : IDisposable
                 {
                     protocolVersion = "2024-11-05",
                     capabilities = new { },
-                    clientInfo = new { name = "Windows-Island", version = "4.0.0" }
+                    clientInfo = new { name = "Windows-Island", version = "4.4.0" }
                 };
                 await SendRpcAsync("initialize", initParams, token);
                 await SendNotificationAsync("notifications/initialized", token);
@@ -341,7 +531,10 @@ public sealed class McpClientService : IDisposable
             catch (Exception ex)
             {
                 IsConnected = false;
-                LastError = ex.Message.Length > 80 ? ex.Message[..80] + "…" : ex.Message;
+                string stderrHint = GetRecentStderrSummary();
+                string detail = string.IsNullOrEmpty(stderrHint) ? ex.Message : $"{ex.Message} ({stderrHint})";
+                LastError = detail.Length > 100 ? detail[..100] + "…" : detail;
+                App.LogDiag($"McpClient.Connect:{_name}", detail);
             }
         }
 
@@ -379,6 +572,12 @@ public sealed class McpClientService : IDisposable
                 if (text.Length > 3500) text = text[..3500] + "…";
                 return new ToolExecutionResult(text, imgBytes, isErr);
             }
+            catch (TimeoutException ex)
+            {
+                IsConnected = false;
+                LastError = ex.Message;
+                return new ToolExecutionResult($"MCP [{_name}] 调用超时，已标记断开以便下次重连。", IsError: true);
+            }
             catch (Exception ex)
             {
                 return new ToolExecutionResult($"MCP [{_name}] 调用失败：{ex.Message}", IsError: true);
@@ -412,7 +611,37 @@ public sealed class McpClientService : IDisposable
             _proc = Process.Start(psi) ?? throw new InvalidOperationException($"无法启动 {_entry.Command}");
             _stdin = new StreamWriter(_proc.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true };
             _readLoopCts = new CancellationTokenSource();
-            _ = Task.Run(() => StdioReadLoopAsync(_proc.StandardOutput, _readLoopCts.Token));
+            var loopToken = _readLoopCts.Token;
+            _ = Task.Run(() => StdioReadLoopAsync(_proc.StandardOutput, loopToken));
+            _ = Task.Run(() => StdioStderrDrainLoopAsync(_proc.StandardError, loopToken));
+        }
+
+        private async Task StdioStderrDrainLoopAsync(StreamReader errReader, CancellationToken token)
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    string? line = await errReader.ReadLineAsync(token);
+                    if (line == null) break;
+                    string trimmed = line.Trim();
+                    if (trimmed.Length == 0) continue;
+                    if (trimmed.Length > 240) trimmed = trimmed[..240] + "…";
+                    lock (_stderrLock)
+                    {
+                        _stderrRing.Enqueue(trimmed);
+                        while (_stderrRing.Count > MaxStderrLines)
+                            _stderrRing.Dequeue();
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private string GetRecentStderrSummary()
+        {
+            lock (_stderrLock)
+                return _stderrRing.Count == 0 ? "" : _stderrRing.Last();
         }
 
         private async Task StdioReadLoopAsync(StreamReader reader, CancellationToken token)
@@ -466,13 +695,20 @@ public sealed class McpClientService : IDisposable
             var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
             _pending[id] = tcs;
 
-            using var reg = token.Register(() => tcs.TrySetCanceled(token));
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
-            using var tReg = timeoutCts.Token.Register(() => tcs.TrySetException(new TimeoutException($"MCP {_name} 响应超时")));
+            try
+            {
+                using var reg = token.Register(() => tcs.TrySetCanceled(token));
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+                using var tReg = timeoutCts.Token.Register(() => tcs.TrySetException(new TimeoutException($"MCP {_name} 响应超时")));
 
-            await _stdin.WriteLineAsync(payload);
-            return await tcs.Task;
+                await _stdin.WriteLineAsync(payload);
+                return await tcs.Task;
+            }
+            finally
+            {
+                _pending.TryRemove(id, out _);
+            }
         }
 
         private async Task SendNotificationAsync(string method, CancellationToken token)
@@ -538,6 +774,7 @@ public sealed class McpClientService : IDisposable
         {
             IsConnected = false;
             try { _readLoopCts?.Cancel(); } catch { }
+            try { _readLoopCts?.Dispose(); } catch { }
             try { _stdin?.Dispose(); } catch { }
             try
             {

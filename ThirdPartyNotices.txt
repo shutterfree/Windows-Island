@@ -36,3 +36,7 @@ Third-Party Open-Source Libraries
    Copyright (c) .NET Foundation and Contributors
    https://github.com/dotnet/runtime
 
+4. Opensky (MIT License — design & Windows UIA/risk/VAD algorithms inspiration)
+   Copyright (c) 2026 Saad Kamal and Opensky contributors
+   https://github.com/saadkamal/opensky
+

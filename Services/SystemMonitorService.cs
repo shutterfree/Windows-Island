@@ -1,9 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Management;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -14,8 +14,14 @@ using NAudio.CoreAudioApi.Interfaces;
 
 namespace Island.Services;
 
-public sealed record PlaybackDeviceItem(string Id, string Name, string FullName, bool IsDefault);
-
+/// <summary>
+/// Deadlock-free system &amp; CoreAudio monitor (v5.0 MTA Actor architecture):
+/// - ALL CoreAudio COM objects (MMDeviceEnumerator / MMDevice / IMMNotificationClient)
+///   are created, queried, mutated, and disposed EXCLUSIVELY on a single dedicated MTA worker thread.
+/// - The WPF UI STA thread NEVER touches a CoreAudio RCW and NEVER acquires an audio lock;
+///   UI reads lock-free immutable snapshots (CachedVolume) in 0ms.
+/// - Brightness uses native Win32 LCD IOCTL / DDC-CI via NativeDesktopUtil (zero WMI / System.Management).
+/// </summary>
 public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
 {
     private const int SW_RESTORE = 9;
@@ -68,10 +74,7 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
             int size = sb.Capacity;
             return QueryFullProcessImageName(hProc, 0, sb, ref size) ? sb.ToString() : "";
         }
-        finally
-        {
-            CloseHandle(hProc);
-        }
+        finally { CloseHandle(hProc); }
     }
 
     public static string GetForegroundProcessName()
@@ -96,10 +99,11 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
         if (processNames == null || processNames.Length == 0) return false;
         string fgName = GetForegroundProcessName();
         if (string.IsNullOrEmpty(fgName)) return false;
-        foreach (string candidate in processNames)
+        foreach (string rawCandidate in processNames)
         {
-            if (fgName.Equals(candidate, StringComparison.OrdinalIgnoreCase) ||
-                fgName.Contains(candidate, StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrWhiteSpace(rawCandidate)) continue;
+            string candidate = Path.GetFileNameWithoutExtension(rawCandidate.Trim());
+            if (fgName.Equals(candidate, StringComparison.OrdinalIgnoreCase))
                 return true;
         }
         return false;
@@ -117,10 +121,6 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
         "CaptureOverlay", "Snip", "QQScreen", "WeChatScreen", "ScreenCapture"
     };
 
-    /// <summary>
-    /// Detects whether a screenshot/screen-clipping overlay (Win+Shift+S, WeChat Alt+A, QQ Ctrl+Alt+A, Snipaste, PixPin, etc.)
-    /// currently owns foreground focus so the Island avoids collapsing or hiding itself right as the user takes a screenshot.
-    /// </summary>
     public static bool IsScreenshotToolForeground()
     {
         try
@@ -147,7 +147,6 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
                 }
             }
 
-            // WeChat / QQ screenshot overlays are fullscreen windows owned by Weixin/WeChat/QQ/WeChatAppEx
             if (fgProc.Contains("Weixin", StringComparison.OrdinalIgnoreCase) ||
                 fgProc.Contains("WeChat", StringComparison.OrdinalIgnoreCase) ||
                 fgProc.Equals("QQ", StringComparison.OrdinalIgnoreCase) ||
@@ -161,9 +160,7 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
                     {
                         int mw = Math.Max(1, mi.rcMonitor.Right - mi.rcMonitor.Left);
                         int mh = Math.Max(1, mi.rcMonitor.Bottom - mi.rcMonitor.Top);
-                        int ww = wr.Right - wr.Left;
-                        int wh = wr.Bottom - wr.Top;
-                        if (ww >= mw - 4 && wh >= mh - 4)
+                        if (wr.Right - wr.Left >= mw - 4 && wr.Bottom - wr.Top >= mh - 4)
                             return true;
                     }
                 }
@@ -173,103 +170,139 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
         return false;
     }
 
+    // ==================== Dedicated Single-Threaded MTA Audio Actor ====================
+    private readonly BlockingCollection<Action> _actorQueue = new();
+    private Thread? _actorThread;
     private MMDeviceEnumerator? _deviceEnumerator;
     private MMDevice? _volumeDevice;
-    private readonly object _audioLock = new();
-    private double _lastVolume = -1;
-    private IReadOnlyList<PlaybackDeviceItem> _cachedPlaybackDevices = Array.Empty<PlaybackDeviceItem>();
-    private DateTime _playbackCacheUpdatedUtc = DateTime.MinValue;
+
+    private double _cachedVolume = 50.0;
+    private double _lastNotifiedVolume = -1;
+    private int _pendingVolumeScaled = -1; // Coalesced slider writes (0..10000)
     private CancellationTokenSource? _brightnessDebounceCts;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public event Action<double>? VolumeChanged;
     public event Action<string>? DefaultAudioDeviceChanged;
 
-    public SystemMonitorService()
-    {
-    }
+    public double CachedVolume => Volatile.Read(ref _cachedVolume);
 
     public void StartAudioMonitoring()
     {
-        lock (_audioLock)
+        if (_disposed || _actorThread != null) return;
+        _actorThread = new Thread(RunAudioActorLoop)
         {
-            if (_disposed) return;
+            IsBackground = true,
+            Name = "IslandAudioMtaActor"
+        };
+        _actorThread.SetApartmentState(ApartmentState.MTA);
+        _actorThread.Start();
+        EnqueueActor(() =>
+        {
             try
             {
-                _deviceEnumerator ??= new MMDeviceEnumerator();
+                _deviceEnumerator = new MMDeviceEnumerator();
                 _deviceEnumerator.RegisterEndpointNotificationCallback(this);
-                AttachDefaultAudioEndpoint();
-                RefreshPlaybackDevicesCacheInternal(4);
+                AttachDefaultAudioEndpointOnActor();
             }
             catch { }
+        });
+    }
+
+    private void RunAudioActorLoop()
+    {
+        try
+        {
+            foreach (var work in _actorQueue.GetConsumingEnumerable())
+            {
+                if (_disposed) break;
+                try { work(); } catch { }
+            }
+        }
+        catch { }
+        finally
+        {
+            DisposeComOnActor();
         }
     }
 
-    private void AttachDefaultAudioEndpoint()
+    private void EnqueueActor(Action work)
     {
-        lock (_audioLock)
+        if (_disposed) return;
+        try { _actorQueue.Add(work); } catch { }
+    }
+
+    private void AttachDefaultAudioEndpointOnActor()
+    {
+        try
         {
-            try
+            if (_deviceEnumerator == null || _disposed) return;
+            var device = _deviceEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            if (_volumeDevice?.ID == device.ID)
             {
-                if (_deviceEnumerator == null) return;
-                var device = _deviceEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                if (_volumeDevice?.ID == device.ID)
-                {
-                    device.Dispose();
-                    return;
-                }
-                if (_volumeDevice != null)
-                {
-                    _volumeDevice.AudioEndpointVolume.OnVolumeNotification -= OnEndpointVolumeNotification;
-                    _volumeDevice.Dispose();
-                }
-                _volumeDevice = device;
-                _lastVolume = device.AudioEndpointVolume.MasterVolumeLevelScalar * 100.0;
-                device.AudioEndpointVolume.OnVolumeNotification += OnEndpointVolumeNotification;
+                device.Dispose();
+                return;
             }
-            catch { }
+            if (_volumeDevice != null)
+            {
+                try { _volumeDevice.AudioEndpointVolume.OnVolumeNotification -= OnEndpointVolumeNotification; } catch { }
+                _volumeDevice.Dispose();
+            }
+            _volumeDevice = device;
+            double vol = Math.Clamp(device.AudioEndpointVolume.MasterVolumeLevelScalar * 100.0, 0, 100);
+            Volatile.Write(ref _cachedVolume, vol);
+            _lastNotifiedVolume = vol;
+            device.AudioEndpointVolume.OnVolumeNotification += OnEndpointVolumeNotification;
         }
+        catch { }
     }
 
     private void OnEndpointVolumeNotification(AudioVolumeNotificationData data)
     {
-        double vol = data.MasterVolume * 100.0;
-        if (Math.Abs(vol - _lastVolume) < 0.8) return;
-        _lastVolume = vol;
+        double vol = Math.Clamp(data.MasterVolume * 100.0, 0, 100);
+        Volatile.Write(ref _cachedVolume, vol);
+        if (Math.Abs(vol - _lastNotifiedVolume) < 0.8) return;
+        _lastNotifiedVolume = vol;
         VolumeChanged?.Invoke(vol);
     }
 
-    public double GetCurrentVolume()
-    {
-        lock (_audioLock)
-        {
-            try
-            {
-                if (_volumeDevice == null) AttachDefaultAudioEndpoint();
-                return _volumeDevice != null ? _volumeDevice.AudioEndpointVolume.MasterVolumeLevelScalar * 100.0 : 50.0;
-            }
-            catch { return 50.0; }
-        }
-    }
+    /// <summary>
+    /// Lock-free 0ms read of the latest cached master volume (never blocks UI STA thread).
+    /// </summary>
+    public double GetCurrentVolume() => Volatile.Read(ref _cachedVolume);
 
+    /// <summary>
+    /// Coalesced non-blocking volume write dispatched to the MTA audio actor (0ms on UI thread).
+    /// </summary>
     public void SetVolume(double percent)
     {
-        lock (_audioLock)
+        double clamped = Math.Clamp(percent, 0.0, 100.0);
+        Volatile.Write(ref _cachedVolume, clamped);
+        int scaled = (int)Math.Round(clamped * 100.0);
+        int prev = Interlocked.Exchange(ref _pendingVolumeScaled, scaled);
+        if (prev < 0)
         {
-            try
+            EnqueueActor(() =>
             {
-                if (_volumeDevice == null) AttachDefaultAudioEndpoint();
-                if (_volumeDevice != null)
+                int target = Interlocked.Exchange(ref _pendingVolumeScaled, -1);
+                if (target < 0 || _disposed) return;
+                try
                 {
-                    float scalar = (float)Math.Clamp(percent / 100.0, 0.0, 1.0);
-                    _lastVolume = scalar * 100.0;
-                    _volumeDevice.AudioEndpointVolume.MasterVolumeLevelScalar = scalar;
+                    if (_volumeDevice == null) AttachDefaultAudioEndpointOnActor();
+                    if (_volumeDevice != null)
+                    {
+                        float scalar = (float)Math.Clamp(target / 10000.0, 0.0, 1.0);
+                        _lastNotifiedVolume = scalar * 100.0;
+                        Volatile.Write(ref _cachedVolume, _lastNotifiedVolume);
+                        _volumeDevice.AudioEndpointVolume.MasterVolumeLevelScalar = scalar;
+                    }
                 }
-            }
-            catch { }
+                catch { }
+            });
         }
     }
 
+    // ==================== Fullscreen & Window Focusing ====================
     public bool IsForegroundFullScreen(IntPtr selfHwnd)
     {
         try
@@ -289,11 +322,9 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
 
         try
         {
-            GetWindowThreadProcessId(fg, out uint pid);
-            if (pid == 0) return false;
-            using var proc = Process.GetProcessById((int)pid);
-            string pName = proc.ProcessName;
-            if (pName.Contains("explorer", StringComparison.OrdinalIgnoreCase) ||
+            string pName = GetForegroundProcessName();
+            if (string.IsNullOrEmpty(pName) ||
+                pName.Contains("explorer", StringComparison.OrdinalIgnoreCase) ||
                 pName.Contains("wallpaper", StringComparison.OrdinalIgnoreCase) ||
                 pName.Contains("desktop", StringComparison.OrdinalIgnoreCase) ||
                 pName.Contains("SearchHost", StringComparison.OrdinalIgnoreCase) ||
@@ -326,7 +357,6 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
         try
         {
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-
             IntPtr fg = GetForegroundWindow();
             uint curTid = GetCurrentThreadId();
             uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out _) : 0;
@@ -371,18 +401,11 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
                 }
             }
             catch { }
-            finally
-            {
-                foreach (var p in procs) p.Dispose();
-            }
+            finally { foreach (var p in procs) p.Dispose(); }
         }
 
-        if (pids.Count == 0)
-            return false;
+        if (pids.Count == 0) return false;
 
-        // Tier 1: Strictly match VISIBLE top-level windows only!
-        // IMPORTANT: Never call ShowWindow(SW_SHOW) on a tray-hidden WeChat 4.0 Qt5 window (WS_VISIBLE == 0),
-        // because Qt's BackingStore is suspended while hidden and forcing SW_SHOW produces a frozen white blank window!
         IntPtr bestVisibleHwnd = IntPtr.Zero;
         int bestScore = int.MinValue;
 
@@ -396,10 +419,7 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
             GetClassName(h, clsSb, clsSb.Capacity);
             string cls = clsSb.ToString();
             foreach (string ignored in IgnoredHelperWindowClasses)
-            {
-                if (cls.Contains(ignored, StringComparison.OrdinalIgnoreCase))
-                    return true;
-            }
+                if (cls.Contains(ignored, StringComparison.OrdinalIgnoreCase)) return true;
 
             var txtSb = new StringBuilder(128);
             GetWindowText(h, txtSb, txtSb.Capacity);
@@ -408,20 +428,13 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
             if (!GetWindowRect(h, out RECT rect)) return true;
             int w = rect.Right - rect.Left;
             int ht = rect.Bottom - rect.Top;
-            // Allow minimized-to-taskbar windows (IsIconic has tiny rect around -32000)
             if (!IsIconic(h) && (w < 200 || ht < 140)) return true;
 
             int score = 0;
             if (cls.Equals("WeChatMainWndForPC", StringComparison.OrdinalIgnoreCase)) score += 1000;
-            if (title.Equals("微信", StringComparison.Ordinal) ||
-                title.Equals("WeChat", StringComparison.OrdinalIgnoreCase) ||
-                title.Equals("QQ", StringComparison.OrdinalIgnoreCase) ||
-                title.Equals("TIM", StringComparison.OrdinalIgnoreCase))
-                score += 600;
-            else if (title.Equals("Weixin", StringComparison.OrdinalIgnoreCase))
-                score += 100;
-            else if (!string.IsNullOrEmpty(title))
-                score += 180;
+            if (title is "微信" or "WeChat" or "QQ" or "TIM") score += 600;
+            else if (title.Equals("Weixin", StringComparison.OrdinalIgnoreCase)) score += 100;
+            else if (!string.IsNullOrEmpty(title)) score += 180;
 
             if (cls.StartsWith("Qt5", StringComparison.OrdinalIgnoreCase) ||
                 cls.StartsWith("Qt6", StringComparison.OrdinalIgnoreCase) ||
@@ -431,11 +444,7 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
 
             if (w >= 360 && ht >= 260) score += 200;
 
-            if (score > bestScore)
-            {
-                bestScore = score;
-                bestVisibleHwnd = h;
-            }
+            if (score > bestScore) { bestScore = score; bestVisibleHwnd = h; }
             return true;
         }, IntPtr.Zero);
 
@@ -446,28 +455,15 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
             return true;
         }
 
-        // Tier 2 & 3: App is minimized to system tray (no visible window).
-        // Wake via Windows Shell native UIA tray icon Invoke (triggers Qt's own BackingStore restore -> zero white screen, zero multi-open!).
         bool isWeChat = processNames.Any(n => n.Equals("Weixin", StringComparison.OrdinalIgnoreCase) || n.Equals("WeChat", StringComparison.OrdinalIgnoreCase));
         bool isQQ = processNames.Any(n => n.Equals("QQ", StringComparison.OrdinalIgnoreCase) || n.Equals("TIM", StringComparison.OrdinalIgnoreCase));
         string[] trayKeywords = isWeChat ? new[] { "微信", "WeChat", "Weixin" }
                               : isQQ ? new[] { "QQ", "TIM" }
                               : processNames;
 
-        if (TryInvokeTrayIcon(trayKeywords))
-            return true;
-
-        // Tier 4: Safe default global wake hotkey (Ctrl+Alt+W for WeChat, Ctrl+Alt+Z for QQ)
-        if (isWeChat)
-        {
-            SendCtrlAltKey(0x57); // 'W'
-            return true;
-        }
-        if (isQQ)
-        {
-            SendCtrlAltKey(0x5A); // 'Z'
-            return true;
-        }
+        if (TryInvokeTrayIcon(trayKeywords)) return true;
+        if (isWeChat) { SendCtrlAltKey(0x57); return true; }
+        if (isQQ) { SendCtrlAltKey(0x5A); return true; }
         return false;
     }
 
@@ -476,28 +472,18 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
         try
         {
             var root = AutomationElement.RootElement;
-            if (root == null) return false;
-
-            var tray = root.FindFirst(TreeScope.Children, new PropertyCondition(AutomationElement.ClassNameProperty, "Shell_TrayWnd"));
+            var tray = root?.FindFirst(TreeScope.Children, new PropertyCondition(AutomationElement.ClassNameProperty, "Shell_TrayWnd"));
             if (tray == null) return false;
+            if (TryInvokeMatchingButton(tray, keywords)) return true;
 
-            // Tier 2: Check pinned tray icons and running taskbar buttons on Shell_TrayWnd directly
-            if (TryInvokeMatchingButton(tray, keywords))
-                return true;
-
-            // Tier 3: Open Windows 11/10 hidden tray overflow ("显示隐藏的图标" / "Show Hidden Icons") and invoke matching icon
             var chevron = FindOverflowChevron(tray);
             if (chevron != null && chevron.TryGetCurrentPattern(InvokePattern.Pattern, out object? chevPat) && chevPat is InvokePattern chevInvoke)
             {
                 chevInvoke.Invoke();
                 Thread.Sleep(110);
-
-                var overflow = root.FindFirst(TreeScope.Children, new PropertyCondition(AutomationElement.ClassNameProperty, "TopLevelWindowForOverflowXamlIsland"))
+                var overflow = root!.FindFirst(TreeScope.Children, new PropertyCondition(AutomationElement.ClassNameProperty, "TopLevelWindowForOverflowXamlIsland"))
                             ?? root.FindFirst(TreeScope.Children, new PropertyCondition(AutomationElement.ClassNameProperty, "NotifyIconOverflowWindow"));
-                if (overflow != null && TryInvokeMatchingButton(overflow, keywords))
-                    return true;
-
-                // Close overflow popup if nothing matched so we leave taskbar tidy
+                if (overflow != null && TryInvokeMatchingButton(overflow, keywords)) return true;
                 try { chevInvoke.Invoke(); } catch { }
             }
         }
@@ -513,19 +499,16 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
             if (buttons == null) return false;
             foreach (AutomationElement btn in buttons)
             {
-                string name = "";
+                string name;
                 try { name = btn.Current.Name ?? ""; } catch { continue; }
                 if (string.IsNullOrWhiteSpace(name)) continue;
-
                 foreach (string kw in keywords)
                 {
-                    if (name.Contains(kw, StringComparison.OrdinalIgnoreCase))
+                    if (name.Contains(kw, StringComparison.OrdinalIgnoreCase) &&
+                        btn.TryGetCurrentPattern(InvokePattern.Pattern, out object? pat) && pat is InvokePattern inv)
                     {
-                        if (btn.TryGetCurrentPattern(InvokePattern.Pattern, out object? pat) && pat is InvokePattern inv)
-                        {
-                            inv.Invoke();
-                            return true;
-                        }
+                        inv.Invoke();
+                        return true;
                     }
                 }
             }
@@ -542,16 +525,13 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
             if (buttons == null) return null;
             foreach (AutomationElement btn in buttons)
             {
-                string name = "";
-                string autoId = "";
+                string name, autoId;
                 try { name = btn.Current.Name ?? ""; autoId = btn.Current.AutomationId ?? ""; } catch { continue; }
                 if (name.Contains("显示隐藏的图标", StringComparison.OrdinalIgnoreCase) ||
                     name.Contains("Show Hidden Icons", StringComparison.OrdinalIgnoreCase) ||
                     name.Contains("Notification Chevron", StringComparison.OrdinalIgnoreCase) ||
                     (autoId.Equals("SystemTrayIcon", StringComparison.OrdinalIgnoreCase) && name.Contains("隐藏", StringComparison.OrdinalIgnoreCase)))
-                {
                     return btn;
-                }
             }
         }
         catch { }
@@ -562,144 +542,23 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
     {
         try
         {
-            const byte VK_CONTROL = 0x11;
-            const byte VK_MENU = 0x12;
-            keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
-            keybd_event(VK_MENU, 0, 0, UIntPtr.Zero);
+            keybd_event(0x11, 0, 0, UIntPtr.Zero);
+            keybd_event(0x12, 0, 0, UIntPtr.Zero);
             keybd_event(vk, 0, 0, UIntPtr.Zero);
             Thread.Sleep(25);
             keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(0x12, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(0x11, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
         }
         catch { }
-    }
-
-    [ComImport, Guid("294935CE-F637-4E7C-A41B-AB255460B862")]
-    private class PolicyConfigVistaClient { }
-
-    [ComImport, Guid("568b9108-44bf-40b4-9006-86afe5b5a620"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IPolicyConfigVista
-    {
-        int GetMixFormat(string pszDeviceName, IntPtr ppFormat);
-        int GetDeviceFormat(string pszDeviceName, int bDefault, IntPtr ppFormat);
-        int SetDeviceFormat(string pszDeviceName, IntPtr pEndpointFormat, IntPtr mixFormat);
-        int GetProcessingPeriod(string pszDeviceName, int bDefault, IntPtr pmftDefaultPeriod, IntPtr pmftMinimumPeriod);
-        int SetProcessingPeriod(string pszDeviceName, IntPtr pmftPeriod);
-        int GetShareMode(string pszDeviceName, IntPtr pMode);
-        int SetShareMode(string pszDeviceName, IntPtr mode);
-        int GetPropertyValue(string pszDeviceName, IntPtr key, IntPtr pv);
-        int SetPropertyValue(string pszDeviceName, IntPtr key, IntPtr pv);
-        int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string wszDeviceId, int role);
-        int SetEndpointVisibility(string pszDeviceName, int bVisible);
-    }
-
-    public IReadOnlyList<PlaybackDeviceItem> GetActivePlaybackDevices(int max = 4, bool forceRefresh = false)
-    {
-        lock (_audioLock)
-        {
-            if (!forceRefresh && _cachedPlaybackDevices.Count > 0 && (DateTime.UtcNow - _playbackCacheUpdatedUtc).TotalSeconds < 8.0)
-                return _cachedPlaybackDevices;
-
-            return RefreshPlaybackDevicesCacheInternal(max);
-        }
-    }
-
-    private IReadOnlyList<PlaybackDeviceItem> RefreshPlaybackDevicesCacheInternal(int max = 4)
-    {
-        var result = new List<PlaybackDeviceItem>();
-        try
-        {
-            _deviceEnumerator ??= new MMDeviceEnumerator();
-            string defaultId = "";
-            try
-            {
-                using var def = _deviceEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                defaultId = def?.ID ?? "";
-            }
-            catch { }
-
-            var devices = _deviceEnumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-            if (devices != null)
-            {
-                foreach (var d in devices)
-                {
-                    try
-                    {
-                        string id = "";
-                        try { id = d.ID ?? ""; } catch { }
-                        if (string.IsNullOrEmpty(id)) continue;
-
-                        string full = "音频设备";
-                        try { if (!string.IsNullOrWhiteSpace(d.FriendlyName)) full = d.FriendlyName; } catch { }
-
-                        string name = full;
-                        try
-                        {
-                            if (!string.IsNullOrWhiteSpace(d.DeviceFriendlyName))
-                                name = d.DeviceFriendlyName;
-                        }
-                        catch { }
-
-                        result.Add(new PlaybackDeviceItem(id, name, full, string.Equals(id, defaultId, StringComparison.OrdinalIgnoreCase)));
-                        if (result.Count >= max) break;
-                    }
-                    catch { }
-                    finally
-                    {
-                        try { d.Dispose(); } catch { }
-                    }
-                }
-            }
-        }
-        catch { }
-
-        _cachedPlaybackDevices = result;
-        _playbackCacheUpdatedUtc = DateTime.UtcNow;
-        return result;
-    }
-
-    public bool SetDefaultPlaybackDevice(string deviceId)
-    {
-        if (string.IsNullOrWhiteSpace(deviceId)) return false;
-        try
-        {
-            var policy = (IPolicyConfigVista)new PolicyConfigVistaClient();
-            policy.SetDefaultEndpoint(deviceId, 0); // eConsole
-            policy.SetDefaultEndpoint(deviceId, 1); // eMultimedia
-            policy.SetDefaultEndpoint(deviceId, 2); // eCommunications
-            lock (_audioLock)
-            {
-                _playbackCacheUpdatedUtc = DateTime.MinValue;
-                AttachDefaultAudioEndpoint();
-                RefreshPlaybackDevicesCacheInternal(4);
-            }
-            return true;
-        }
-        catch { return false; }
     }
 
     public static bool EmptyRecycleBin() => SHEmptyRecycleBin(IntPtr.Zero, null, SHERB_NOCONFIRMATION) == 0;
     public static bool LockScreen() => LockWorkStation();
     public static bool SleepComputer() => SetSuspendState(false, false, false);
 
-    public static Task<int> GetBrightnessAsync()
-    {
-        return Task.Run(() =>
-        {
-            try
-            {
-                using var searcher = new ManagementObjectSearcher(@"root\WMI", "SELECT CurrentBrightness FROM WmiMonitorBrightness");
-                foreach (ManagementObject obj in searcher.Get())
-                {
-                    using (obj)
-                        return Convert.ToInt32(obj["CurrentBrightness"]);
-                }
-            }
-            catch { }
-            return -1;
-        });
-    }
+    public static Task<int> GetBrightnessAsync(CancellationToken ct = default)
+        => Task.Run(() => ct.IsCancellationRequested ? -1 : NativeDesktopUtil.GetMonitorBrightness(), ct);
 
     public void SetBrightnessDebounced(int value)
     {
@@ -707,71 +566,61 @@ public sealed class SystemMonitorService : IMMNotificationClient, IDisposable
         _brightnessDebounceCts?.Dispose();
         var cts = new CancellationTokenSource();
         _brightnessDebounceCts = cts;
-
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(90, cts.Token);
-                using var searcher = new ManagementObjectSearcher(@"root\WMI", "SELECT * FROM WmiMonitorBrightnessMethods");
-                foreach (ManagementObject obj in searcher.Get())
-                {
-                    using (obj)
-                        obj.InvokeMethod("WmiSetBrightness", new object[] { 1, Math.Clamp(value, 0, 100) });
-                }
+                await Task.Delay(75, cts.Token);
+                NativeDesktopUtil.SetMonitorBrightness(value);
             }
-            catch (OperationCanceledException) { }
             catch { }
         });
     }
 
-    // IMMNotificationClient callbacks: rebind volume watcher automatically when user switches default speaker/headset.
     void IMMNotificationClient.OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
     {
         if (flow == DataFlow.Render && role == Role.Multimedia)
         {
-            _playbackCacheUpdatedUtc = DateTime.MinValue;
-            Task.Run(() =>
+            EnqueueActor(() =>
             {
-                AttachDefaultAudioEndpoint();
-                try
-                {
-                    lock (_audioLock)
-                    {
-                        RefreshPlaybackDevicesCacheInternal(4);
-                        string? name = _volumeDevice?.FriendlyName;
-                        if (!string.IsNullOrWhiteSpace(name))
-                            DefaultAudioDeviceChanged?.Invoke(name);
-                    }
-                }
-                catch { }
+                AttachDefaultAudioEndpointOnActor();
+                string? name = null;
+                try { name = _volumeDevice?.FriendlyName; } catch { }
+                if (!string.IsNullOrWhiteSpace(name))
+                    DefaultAudioDeviceChanged?.Invoke(name);
             });
         }
     }
-    void IMMNotificationClient.OnDeviceStateChanged(string deviceId, DeviceState newState) => _playbackCacheUpdatedUtc = DateTime.MinValue;
-    void IMMNotificationClient.OnDeviceAdded(string pwstrDeviceId) => _playbackCacheUpdatedUtc = DateTime.MinValue;
-    void IMMNotificationClient.OnDeviceRemoved(string deviceId) => _playbackCacheUpdatedUtc = DateTime.MinValue;
+
+    void IMMNotificationClient.OnDeviceStateChanged(string deviceId, DeviceState newState) { }
+    void IMMNotificationClient.OnDeviceAdded(string pwstrDeviceId) { }
+    void IMMNotificationClient.OnDeviceRemoved(string deviceId) { }
     void IMMNotificationClient.OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key) { }
+
+    private void DisposeComOnActor()
+    {
+        if (_volumeDevice != null)
+        {
+            try { _volumeDevice.AudioEndpointVolume.OnVolumeNotification -= OnEndpointVolumeNotification; } catch { }
+            try { _volumeDevice.Dispose(); } catch { }
+            _volumeDevice = null;
+        }
+        if (_deviceEnumerator != null)
+        {
+            try { _deviceEnumerator.UnregisterEndpointNotificationCallback(this); } catch { }
+            try { _deviceEnumerator.Dispose(); } catch { }
+            _deviceEnumerator = null;
+        }
+    }
 
     public void Dispose()
     {
-        lock (_audioLock)
-        {
-            _disposed = true;
-            _brightnessDebounceCts?.Cancel();
-            _brightnessDebounceCts?.Dispose();
-            if (_volumeDevice != null)
-            {
-                try { _volumeDevice.AudioEndpointVolume.OnVolumeNotification -= OnEndpointVolumeNotification; } catch { }
-                _volumeDevice.Dispose();
-                _volumeDevice = null;
-            }
-            if (_deviceEnumerator != null)
-            {
-                try { _deviceEnumerator.UnregisterEndpointNotificationCallback(this); } catch { }
-                _deviceEnumerator.Dispose();
-                _deviceEnumerator = null;
-            }
-        }
+        if (_disposed) return;
+        _disposed = true;
+        _brightnessDebounceCts?.Cancel();
+        _brightnessDebounceCts?.Dispose();
+        try { _actorQueue.CompleteAdding(); } catch { }
+        try { _actorThread?.Join(600); } catch { }
+        _actorQueue.Dispose();
     }
 }
